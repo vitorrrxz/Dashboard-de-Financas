@@ -4,6 +4,7 @@ import { requireAuth } from '../lib/auth.js';
 import { sendInternalError } from '../lib/http.js';
 import { shiftMonthKey, todayISO } from '../lib/dates.js';
 import { BASE_CURRENCY } from '../lib/money.js';
+import { isCardTransaction } from '../lib/cardBills.js';
 import { NOTIFICATION_SETTINGS, buildDueNotifications, detectUnusualSpending } from '../lib/notificationsCore.js';
 
 export const router = express.Router();
@@ -61,16 +62,19 @@ router.post('/generate', requireAuth, async (req, res) => {
       // média e o gasto do mês. Gasto em moeda estrangeira fica fora deste alerta.
       prisma.transaction.findMany({
         where: { userId, currency: BASE_CURRENCY, date: { gte: baselineStart, lte: today } },
-        select: { date: true, amount: true, category: true },
+        select: { date: true, amount: true, category: true, paymentType: true, accountId: true },
       }),
       // O início do histórico decide quais meses da média estão completos — ver
       // `detectUnusualSpending`. Precisa ser o de TODAS as transações, não só as da janela.
       prisma.transaction.findFirst({ where: { userId }, orderBy: { date: 'asc' }, select: { date: true } }),
     ]);
 
+    const cardIds = new Set(creditAccounts.map(a => a.id));
+    const spending = recentTransactions.map(t => ({ ...t, card: isCardTransaction(t, cardIds) }));
+
     const candidates = [
       ...buildDueNotifications(debts, creditAccounts, today, settings.dueSoonDays),
-      ...detectUnusualSpending(recentTransactions, today, {
+      ...detectUnusualSpending(spending, today, {
         months: settings.unusualSpendingMonths,
         threshold: settings.unusualSpendingThreshold,
         minCents: settings.unusualSpendingMinCents,

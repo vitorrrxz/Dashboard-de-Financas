@@ -318,6 +318,27 @@ describe('Backup e restauração (FIN-079/FIN-080)', () => {
       expect(received.transactions.find(t => t.name === 'PIX Amigo').recurringId).toBe(novoDevedor.id);
     });
 
+    it('parcela, fatura e PIX no crédito vão e voltam; a conexão da Pluggy relê o que já importou', async () => {
+      const user = await newUser();
+      const { card } = await seed(user);
+      const fields = { paymentType: 'pix_credit', installmentNumber: 2, totalInstallments: 6, billMonth: '2026-10' };
+      await call(user, 'post', '/api/transactions', { name: 'Ana', category: 'Outros', date: '2026-09-10', amount: -5000, accountId: card.id, ...fields });
+      await prisma.pluggyItem.create({ data: { userId: user.id, pluggyId: 'item-backup', providerName: 'Banco A', status: 'UPDATED', syncVersion: 1 } });
+
+      const backup = await exportOf(user);
+      expect(backup.data.transactions.find(t => t.name === 'Ana')).toMatchObject(fields);
+      expect((await restore(user, backup)).status).toBe(200);
+      expect((await exportOf(user)).data).toEqual(backup.data);
+      expect((await prisma.pluggyItem.findFirst({ where: { userId: user.id } })).syncVersion).toBe(0);
+
+      // Backup de antes desses campos.
+      const old = clone(backup);
+      for (const t of old.data.transactions) for (const key of ['installmentNumber', 'totalInstallments', 'billMonth']) delete t[key];
+      expect((await restore(user, old)).status).toBe(200);
+      expect((await exportOf(user)).data.transactions.find(t => t.name === 'Ana'))
+        .toMatchObject({ paymentType: 'pix_credit', installmentNumber: null, totalInstallments: null, billMonth: null });
+    });
+
     it('a moeda da transação vem da conta, não do arquivo', async () => {
       const user = await newUser();
       await seed(user);

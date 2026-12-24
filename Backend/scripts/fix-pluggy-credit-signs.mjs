@@ -12,7 +12,7 @@
  * histórico que ficou fora dessa janela.
  *
  * O que faz, apenas em transações vindas da Pluggy (`pluggyId` preenchido) que estão em
- * contas do tipo `credit` e ainda não foram corrigidas (`paymentType != 'credit'`):
+ * contas do tipo `credit` e ainda não foram corrigidas (nem `credit` nem `pix_credit`):
  *   1. remove os lançamentos de pagamento da própria fatura — eles duplicam a saída já
  *      registrada na conta corrente e, com o sinal corrigido, virariam receita;
  *   2. inverte o sinal das demais e marca `paymentType = 'credit'`.
@@ -83,7 +83,7 @@ try {
     where: {
       accountId: { in: creditAccounts.map(a => a.id) },
       pluggyId: { not: null },
-      paymentType: { not: 'credit' },
+      paymentType: { notIn: ['credit', 'pix_credit'] },
     },
     select: { id: true, name: true, category: true, date: true, amount: true },
   });

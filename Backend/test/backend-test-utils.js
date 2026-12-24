@@ -10,6 +10,7 @@
 // (por padrão), então cada arquivo de teste que chama isto recebe sua própria instância de
 // `server.js`/Prisma, sem vazar estado entre suítes.
 import { copyFileSync, existsSync, unlinkSync } from 'fs';
+import { createServer } from 'http';
 
 // FIN-121 — segredo do Better Auth (assina os cookies de sessão e cifra os segredos do 2FA).
 export const TEST_AUTH_SECRET = 'test_auth_secret_' + 'x'.repeat(40); // >= 32 chars, exigido pelo servidor
@@ -29,6 +30,9 @@ export async function createTestApp(dbName, { authRateLimit, frontendDir, social
   process.env.BETTER_AUTH_SECRET = TEST_AUTH_SECRET;
   process.env.PLUGGY_CLIENT_ID = '';
   process.env.PLUGGY_CLIENT_SECRET = '';
+  // Assistente: sem chave, mesmo que o .env de quem roda os testes tenha uma — nenhum teste pode chamar (nem
+  // pagar) a API de verdade. O teste do assistente define uma fictícia, apontada para um servidor local.
+  process.env.ANTHROPIC_API_KEY = '';
   process.env.FRONTEND_URL = 'http://localhost:5173';
   // Testes de auth/isolamento fazem dezenas de register/login em sequência contra o mesmo
   // app — sem um limite alto aqui, o rate limit de produção (10/15min, ver FIN-007)
@@ -62,9 +66,17 @@ export async function createTestApp(dbName, { authRateLimit, frontendDir, social
   // suítes de teste.
   const { app, prisma } = await import('../server.js');
 
+  // Um servidor só, já em 127.0.0.1. Com a função `app`, o supertest abre um por requisição no endereço genérico e
+  // conecta em 127.0.0.1: no macOS, um programa qualquer que use a mesma porta só em 127.0.0.1 respondia no lugar do
+  // app, e um teste ao acaso falhava com 404.
+  const server = createServer(app);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+
   return {
-    app,
+    app: server,
     cleanup: async () => {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
       // Precisa desconectar antes de apagar o arquivo — o driver better-sqlite3 mantém o
       // arquivo aberto, e no Windows isso faz o `unlink` falhar com `EBUSY`.
       await prisma.$disconnect();

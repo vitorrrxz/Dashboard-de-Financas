@@ -2,7 +2,9 @@ import './env.js';
 import { PluggyClient } from 'pluggy-sdk';
 import { BASE_CURRENCY, CURRENCY_CODE_PATTERN, toCents } from './money.js';
 import { ruleCategory } from './categorization.js';
+import { shiftMonthKey } from './dates.js';
 import { translatePluggyCategory } from './pluggyCategories.js';
+import { isPixCreditFunding, pluggyLocalDate } from './pluggyClassify.js';
 
 // Pluggy Client — inicialização preguiçosa (lazy). O construtor do SDK lança exceção
 // síncrona ("Missing authorization for API communication") quando clientId/clientSecret
@@ -113,6 +115,8 @@ export function pluggyAmountInAccountCurrency(pluggyTx) {
 // comparação é por inclusão e em minúsculas porque o texto varia entre conectores
 // (categoria normalizada em inglês, descrição no idioma do banco).
 const CREDIT_CARD_PAYMENT_MARKERS = ['credit card payment', 'pagamento de fatura', 'pagamento recebido'];
+// Só no extrato do cartão: numa conta, "Pagamento com saldo" pode ser uma compra paga com o saldo da carteira.
+const CARD_STATEMENT_PAYMENT_MARKERS = ['pagamento com saldo'];
 
 // FIN-103 — transferência entre contas próprias e pagamento de fatura: nem receita nem despesa,
 // então também não geram alerta de gasto. Mesma lista de OWN_TRANSFER_CATEGORIES em
@@ -130,10 +134,15 @@ export const OWN_TRANSFER_CATEGORIES = ['Transferência entre contas', 'Pagament
 // Pagamento reduz a fatura, então nunca vem positivo: a Pluggy põe o "Parcelamento de Fatura"
 // (a parcela cobrada quando se parcela a fatura) na categoria "Credit card payment", mas ele
 // é uma cobrança, e descartá-lo sumia com a parcela do extrato e da fatura aberta.
-export function isCreditCardBillPayment(pluggyTx) {
+//
+// `operationType` é a classificação do próprio banco; o texto cobre os que não a mandam.
+export function isCreditCardBillPayment(pluggyTx, accountType) {
   if (pluggyTx.amount > 0) return false;
+  if (pluggyTx.operationType === 'PAGAMENTO_FATURA') return true;
   const haystack = ((pluggyTx.category ?? '') + ' ' + (pluggyTx.description ?? '')).toLowerCase();
-  return CREDIT_CARD_PAYMENT_MARKERS.some(marker => haystack.includes(marker));
+  const markers = accountType === 'credit'
+    ? [...CREDIT_CARD_PAYMENT_MARKERS, ...CARD_STATEMENT_PAYMENT_MARKERS] : CREDIT_CARD_PAYMENT_MARKERS;
+  return markers.some(marker => haystack.includes(marker));
 }
 
 // FIN-104 — categoria de uma transação nova vinda da Pluggy. O pagamento de fatura visto da conta
@@ -141,10 +150,18 @@ export function isCreditCardBillPayment(pluggyTx) {
 // de receitas e despesas (FIN-103). No cartão, esses lançamentos nem chegam aqui (FIN-092). Só na
 // criação: numa nova sincronização, a categoria que o usuário escolheu fica. FIN-105: uma regra de
 // categoria do usuário vem antes de tudo. A categoria da Pluggy é gravada em pt-BR (pluggyCategories.js).
-export function pluggyTransactionCategory(pluggyTx, rules = []) {
-  return ruleCategory(rules, pluggyTx.description)
-    ?? (pluggyTx.amount < 0 && isCreditCardBillPayment(pluggyTx) ? 'Pagamento de fatura' : (translatePluggyCategory(pluggyTx.category) || 'Outros'));
+// O limite do cartão que entra na conta para um PIX no crédito não é receita: é dinheiro passando do cartão
+// para a conta, fora dos totais como as outras transferências próprias. No cartão, o mesmo texto é a cobrança — gasto.
+export function pluggyTransactionCategory(pluggyTx, rules = [], accountType = undefined) {
+  const rule = ruleCategory(rules, pluggyTx.description);
+  if (rule !== null) return rule;
+  if (accountType !== 'credit' && isPixCreditFunding(pluggyTx)) return 'Transferência entre contas';
+  if (pluggyTx.amount < 0 && isCreditCardBillPayment(pluggyTx)) return 'Pagamento de fatura';
+  return plainPluggyCategory(pluggyTx);
 }
+
+/** A categoria que a Pluggy dá, em pt-BR. Uma transação gravada com ela não teve a categoria mexida pelo usuário. */
+export const plainPluggyCategory = pluggyTx => translatePluggyCategory(pluggyTx.category) || 'Outros';
 
 // FIN-074 — moeda de uma conta vinda da Pluggy (`currencyCode`, ISO 4217). Código ausente ou
 // fora do padrão cai em real — a moeda de todas as contas antes de FIN-074 —, porque um valor
@@ -163,6 +180,40 @@ export function pluggyBillDueDay(bill) {
   if (!bill?.dueDate) return undefined;
   const date = new Date(bill.dueDate);
   return Number.isNaN(date.getTime()) ? undefined : date.getUTCDate();
+}
+
+/**
+ * Dia de fechamento do cartão, da última fatura ou, sem ele nela, dos dados da conta. Só quando faz sentido com
+ * o vencimento que vem junto (de 1 a 20 dias antes): há banco que repete o vencimento ou manda uma data velha.
+ */
+export function pluggyClosingDay(bill, creditData) {
+  for (const [close, due] of [[bill?.billClosingDate, bill?.dueDate], [creditData?.balanceCloseDate, creditData?.balanceDueDate]]) {
+    const days = close && due ? (new Date(due) - new Date(close)) / 86_400_000 : NaN;
+    if (days >= 1 && days <= 20) return new Date(close).getUTCDate();
+  }
+  return undefined;
+}
+
+/**
+ * Lê o mês de VENCIMENTO (YYYY-MM) da fatura de um lançamento do cartão: o da fatura fechada em que ele está
+ * (`billId`) ou o da previsão do banco (`billForecastDate`), que também cobre a fatura aberta e as parcelas
+ * futuras. Sem nenhum dos dois, `null`: a data da compra não diz em que fatura ela entra.
+ *
+ * A previsão é "o mês em que será cobrada", sem dizer se o do vencimento ou o do fechamento, que só diferem no
+ * cartão que vence no começo do mês. Quem responde são os lançamentos que trazem os dois dados: se na maioria
+ * a fatura vence no mês seguinte ao previsto, esse banco informa o do fechamento, e a previsão anda um mês.
+ */
+export function pluggyBillMonthReader(transactions, bills) {
+  const dueMonths = new Map(bills.filter(bill => bill.id && pluggyBillDueDay(bill)).map(bill => [bill.id, new Date(bill.dueDate).toISOString().slice(0, 7)]));
+  const closed = tx => dueMonths.get(tx.creditCardMetadata?.billId) ?? null;
+  const forecast = tx => {
+    const [, year, month] = /^(\d{4})-(\d{1,2})/.exec(tx.creditCardMetadata?.billForecastDate ?? '') ?? [];
+    return year ? `${year}-${month.padStart(2, '0')}` : null;
+  };
+  const both = transactions.filter(tx => closed(tx) && forecast(tx));
+  const late = both.filter(tx => closed(tx) === shiftMonthKey(forecast(tx), 1)).length;
+  const shift = late > both.length / 2 ? 1 : 0;
+  return tx => closed(tx) ?? (forecast(tx) && shiftMonthKey(forecast(tx), shift));
 }
 
 /** Mês seguinte a uma data, como 'YYYY-MM', lido em UTC (mesmo motivo de `pluggyBillDueDay`). */
@@ -187,11 +238,12 @@ export function pluggyPendingBillCents(lastBill, transactions, today = new Date(
   const openMonth = nextMonthUTC(lastBill.dueDate);
   const closing = lastBill.billClosingDate ? new Date(lastBill.billClosingDate).toISOString().slice(0, 10) : null;
   const nextClosing = closing && `${nextMonthUTC(closing)}-${closing.slice(8)}`;
+  const billMonth = pluggyBillMonthReader(transactions, [lastBill]);
   const inOpenBill = tx => {
-    const meta = tx.creditCardMetadata ?? {};
-    if (meta.billId || isCreditCardBillPayment(tx)) return false;
-    if (meta.billForecastDate) return meta.billForecastDate === openMonth;
-    const date = new Date(tx.date).toISOString().slice(0, 10);
+    if (tx.creditCardMetadata?.billId || isCreditCardBillPayment(tx, 'credit')) return false;
+    const month = billMonth(tx);
+    if (month) return month === openMonth;
+    const date = pluggyLocalDate(tx.date);
     return closing !== null && date > closing && date <= nextClosing;
   };
   // Referencial da fatura: compra positiva, estorno negativo (ver `pluggyAmountToCents`).

@@ -4,6 +4,7 @@ import { AccountFilter } from '../components/AccountFilter';
 import { TxTable } from '../components/TxTable';
 import type { FilterOption } from '../components/ColumnFilter';
 import { categoryColor } from '../utils/categories';
+import { formatBRL } from '../utils/money';
 import { PAYMENT_TYPE_META } from '../utils/paymentTypes';
 import { ALL_MONTHS } from '../utils/transactions';
 import type { TransactionTotals } from '../utils/transactions';
@@ -16,7 +17,8 @@ interface TransactionsPageProps {
   onChangeTxMonth: (month: string) => void;
   txMonths: string[];
   monthTotals: TransactionTotals;
-  hiddenInstallments: number;
+  /** Lançamentos parcelados do mês, que ficam em Dívidas, e quanto somam. */
+  hiddenInstallments: { count: number; amount: number };
   onGoToDebts: () => void;
   txFilter: 'all' | 'income' | 'expense';
   onChangeTxFilter: (filter: 'all' | 'income' | 'expense') => void;
@@ -114,14 +116,20 @@ export function TransactionsPage({
 
       {/* FIN-094: os parcelados não aparecem nesta aba — em vez de sumir com eles, avisa
           quantos ficaram de fora e leva direto para a aba onde estão. */}
-      {hiddenInstallments > 0 && (
+      {hiddenInstallments.count > 0 && (
         <p className="text-xs text-textMuted -mt-2 mb-5">
-          {hiddenInstallments} {hiddenInstallments === 1 ? 'lançamento parcelado' : 'lançamentos parcelados'}
-          {txMonth === ALL_MONTHS ? '' : ' deste mês'} {hiddenInstallments === 1 ? 'está' : 'estão'} em{' '}
+          {hiddenInstallments.count} {hiddenInstallments.count === 1 ? 'lançamento parcelado' : 'lançamentos parcelados'}
+          {txMonth === ALL_MONTHS ? '' : ' deste mês'} ({formatBRL(hiddenInstallments.amount)}) {hiddenInstallments.count === 1 ? 'está' : 'estão'} em{' '}
           <button type="button" onClick={onGoToDebts}
             className="text-white font-medium underline underline-offset-2 hover:no-underline">
             Dívidas e parcelamentos
           </button>.
+        </p>
+      )}
+      {monthTotals.future.count > 0 && (
+        <p className="text-xs text-textMuted -mt-2 mb-5">
+          {monthTotals.future.count === 1 ? '1 lançamento com data futura aparece' : `${monthTotals.future.count} lançamentos com data futura aparecem`} na
+          lista, mas {monthTotals.future.count === 1 ? 'não entra' : 'não entram'} na soma ({formatBRL(monthTotals.future.amount)}).
         </p>
       )}
       <div className="panel rounded-2xl p-5 md:p-6">

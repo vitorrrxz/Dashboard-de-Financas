@@ -6,6 +6,8 @@ import type { Transaction, RecurringTransaction } from '../types';
 import type { RecurrenceFrequency } from './dates';
 import { advanceOccurrence, daysBetween } from './dates';
 import { isOwnTransfer } from './categories';
+import { todayISO } from './debts';
+import { isInstallmentTransaction } from './installments';
 
 export interface DetectedSubscription {
   /** Nome normalizado — chave estável do grupo: usada para saber se já virou recorrência e para descartar. */
@@ -34,6 +36,12 @@ const INTERVAL_BOUNDS_DAYS: Record<RecurrenceFrequency, [min: number, max: numbe
   monthly: [24, 35],
   yearly: [355, 376],
 };
+
+/** Dias além do intervalo máximo, sem cobrança nova, para considerar que a assinatura acabou. */
+const ENDED_AFTER_DAYS = 10;
+
+/** Dias entre a gravação e a data do lançamento a partir dos quais ele veio com antecedência, e não por fuso ou fim de semana. */
+const POSTED_AHEAD_DAYS = 3;
 
 /** Nome normalizado para agrupar: minúsculas, sem acento, espaços colapsados (mesma dobra usada em `autoCategory`). */
 export function normalizeSubscriptionName(name: string): string {
@@ -66,18 +74,24 @@ function isAmountStable(amounts: number[]): boolean {
  * Detecta assinaturas nas transações: despesas agrupadas pelo nome normalizado, com 3+ ocorrências
  * em intervalo regular e valor estável. Fica de fora o grupo que já corresponde a uma recorrência
  * cadastrada (`recurring`, ativa ou pausada — o usuário já sabe dela) ou que foi descartado
- * (`dismissedKeys`, ver `subscriptionStorage`).
+ * (`dismissedKeys`, ver `subscriptionStorage`), o que parou de ser cobrado e a compra parcelada, que
+ * tem fim e já conta nas faturas: a que diz "n de N" ou a que o banco lançou no cartão antes da
+ * própria data — assinatura não vem lançada com antecedência.
  */
 export function detectSubscriptions(
   transactions: Transaction[],
   recurring: RecurringTransaction[],
   dismissedKeys: ReadonlySet<string> = new Set(),
+  /** Hoje (YYYY-MM-DD). Existe para os testes. */
+  today = todayISO(),
 ): DetectedSubscription[] {
   const knownKeys = new Set(recurring.map(r => normalizeSubscriptionName(r.name)));
+  const isPostedAhead = (t: Transaction) => (t.paymentType === 'credit' || t.paymentType === 'pix_credit')
+    && (t.date > today || (!!t.createdAt && daysBetween(t.createdAt.slice(0, 10), t.date) > POSTED_AHEAD_DAYS));
 
   const groups = new Map<string, Transaction[]>();
   for (const t of transactions) {
-    if (t.amount >= 0 || isOwnTransfer(t)) continue;
+    if (t.amount >= 0 || isOwnTransfer(t) || isInstallmentTransaction(t)) continue;
     const key = normalizeSubscriptionName(t.name);
     const group = groups.get(key);
     if (group) group.push(t); else groups.set(key, [t]);
@@ -85,7 +99,7 @@ export function detectSubscriptions(
 
   const result: DetectedSubscription[] = [];
   for (const [key, group] of groups) {
-    if (group.length < MIN_OCCURRENCES || knownKeys.has(key) || dismissedKeys.has(key)) continue;
+    if (group.length < MIN_OCCURRENCES || knownKeys.has(key) || dismissedKeys.has(key) || group.some(isPostedAhead)) continue;
 
     const sorted = [...group].sort((a, b) => a.date.localeCompare(b.date));
     const gaps = sorted.slice(1).map((t, i) => daysBetween(sorted[i].date, t.date));
@@ -99,6 +113,7 @@ export function detectSubscriptions(
     if (!isAmountStable(amounts)) continue;
 
     const last = sorted[sorted.length - 1];
+    if (daysBetween(last.date, today) > INTERVAL_BOUNDS_DAYS[frequency][1] + ENDED_AFTER_DAYS) continue;
     result.push({
       key,
       name: last.name,

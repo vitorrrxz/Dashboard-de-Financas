@@ -12,6 +12,10 @@ let nextId = 1;
 function expense(overrides: Partial<Transaction> & { name: string; date: string; amount: number }): Transaction {
   return { id: String(nextId++), category: 'Lazer', ...overrides };
 }
+/** Detecta no dia da última cobrança da lista: nenhuma assinatura parou ainda. */
+function detect(transactions: Transaction[], recurring: RecurringTransaction[], dismissed?: ReadonlySet<string>, today = transactions.map(t => t.date).sort().at(-1)) {
+  return detectSubscriptions(transactions, recurring, dismissed, today);
+}
 
 describe('detectSubscriptions', () => {
   it('mensal com reajuste pequeno é detectada', () => {
@@ -20,7 +24,7 @@ describe('detectSubscriptions', () => {
       expense({ name: 'NETFLIX.COM', date: '2026-07-05', amount: -39.9 }),
       expense({ name: 'NETFLIX.COM', date: '2026-08-06', amount: -44.9 }), // reajuste ~12%, dentro da tolerância
     ];
-    const [sub] = detectSubscriptions(transactions, []);
+    const [sub] = detect(transactions, []);
     expect(sub).toBeDefined();
     expect(sub.frequency).toBe('monthly');
     expect(sub.occurrences).toBe(3);
@@ -35,7 +39,7 @@ describe('detectSubscriptions', () => {
       expense({ name: 'PADARIA DO ZE', date: '2026-06-25', amount: -18 }),
       expense({ name: 'PADARIA DO ZE', date: '2026-07-20', amount: -14 }),
     ];
-    expect(detectSubscriptions(transactions, [])).toEqual([]);
+    expect(detect(transactions, [])).toEqual([]);
   });
 
   it('menos de 3 ocorrências não é detectada', () => {
@@ -43,7 +47,7 @@ describe('detectSubscriptions', () => {
       expense({ name: 'SPOTIFY', date: '2026-06-10', amount: -21.9 }),
       expense({ name: 'SPOTIFY', date: '2026-07-10', amount: -21.9 }),
     ];
-    expect(detectSubscriptions(transactions, [])).toEqual([]);
+    expect(detect(transactions, [])).toEqual([]);
   });
 
   it('reajuste grande demais (fora da tolerância) não é detectado', () => {
@@ -52,7 +56,7 @@ describe('detectSubscriptions', () => {
       expense({ name: 'ACADEMIA X', date: '2026-06-10', amount: -80 }),
       expense({ name: 'ACADEMIA X', date: '2026-07-10', amount: -160 }), // dobrou — não é "reajuste pequeno"
     ];
-    expect(detectSubscriptions(transactions, [])).toEqual([]);
+    expect(detect(transactions, [])).toEqual([]);
   });
 
   it('semanal, quinzenal e anual também são reconhecidos', () => {
@@ -71,7 +75,7 @@ describe('detectSubscriptions', () => {
       expense({ name: 'SEGURO AUTO', date: '2025-03-03', amount: -1200 }),
       expense({ name: 'SEGURO AUTO', date: '2026-03-02', amount: -1300 }),
     ];
-    const found = detectSubscriptions([...biweekly, ...weekly, ...yearly], []);
+    const found = detect([...biweekly, ...weekly, ...yearly], []);
     expect(found.map(s => s.frequency).sort()).toEqual(['biweekly', 'weekly', 'yearly']);
   });
 
@@ -81,7 +85,7 @@ describe('detectSubscriptions', () => {
       expense({ name: 'SALARIO EMPRESA', date: '2026-07-05', amount: 5000, category: 'Receita' }),
       expense({ name: 'SALARIO EMPRESA', date: '2026-08-05', amount: 5000, category: 'Receita' }),
     ];
-    expect(detectSubscriptions(transactions, [])).toEqual([]);
+    expect(detect(transactions, [])).toEqual([]);
   });
 
   it('transferência entre contas próprias e pagamento de fatura não entram', () => {
@@ -90,7 +94,7 @@ describe('detectSubscriptions', () => {
       expense({ name: 'PAGAMENTO CARTAO', date: '2026-07-05', amount: -500, category: 'Pagamento de fatura' }),
       expense({ name: 'PAGAMENTO CARTAO', date: '2026-08-05', amount: -500, category: 'Pagamento de fatura' }),
     ];
-    expect(detectSubscriptions(transactions, [])).toEqual([]);
+    expect(detect(transactions, [])).toEqual([]);
   });
 
   it('grupo que já tem recorrência cadastrada fica de fora, mesmo pausada', () => {
@@ -103,7 +107,7 @@ describe('detectSubscriptions', () => {
       id: 'r1', name: 'netflix', category: 'Lazer', amount: -39.9,
       frequency: 'monthly', nextOccurrence: '2026-09-05', active: false, createdAt: '2026-06-01T00:00:00.000Z',
     }];
-    expect(detectSubscriptions(transactions, recurring)).toEqual([]);
+    expect(detect(transactions, recurring)).toEqual([]);
   });
 
   it('chave descartada fica de fora', () => {
@@ -113,7 +117,7 @@ describe('detectSubscriptions', () => {
       expense({ name: 'DISNEY PLUS', date: '2026-08-05', amount: -27.9 }),
     ];
     const dismissed = new Set([normalizeSubscriptionName('DISNEY PLUS')]);
-    expect(detectSubscriptions(transactions, [], dismissed)).toEqual([]);
+    expect(detect(transactions, [], dismissed)).toEqual([]);
   });
 
   it('ordena as sugestões pela quantidade de ocorrências, da maior para a menor', () => {
@@ -128,8 +132,44 @@ describe('detectSubscriptions', () => {
       expense({ name: 'B', date: '2026-05-01', amount: -20 }),
       expense({ name: 'B', date: '2026-06-01', amount: -20 }),
     ];
-    const found = detectSubscriptions([...three, ...four], []);
+    const found = detect([...three, ...four], []);
     expect(found.map(s => s.name)).toEqual(['B', 'A']);
+  });
+});
+
+describe('detectSubscriptions — compra parcelada e assinatura que acabou', () => {
+  const TODAY = '2026-12-24';
+  const charges = (dates: string[], over: Partial<Transaction> = {}) =>
+    dates.map(date => expense({ name: 'LOJA', date, amount: -30, paymentType: 'credit', ...over }));
+  const DATES = ['2026-10-10', '2026-11-10', '2026-12-10'];
+  const names = (transactions: Transaction[], today = TODAY) => detect(transactions, [], undefined, today).map(s => s.name);
+
+  it('assinatura no cartão é sugerida', () => {
+    expect(names(charges(DATES))).toEqual(['LOJA']);
+  });
+
+  it('parcela não é assinatura: a informada pelo banco, a do nome e a de PIX parcelado', () => {
+    expect(names(DATES.flatMap((date, i) => [
+      ...charges([date], { installmentNumber: i + 1, totalInstallments: 10 }),
+      ...charges([date], { name: 'OUTRA 3/10' }),
+      ...charges([date], { name: 'PIX', paymentType: 'pix_installment' }),
+    ]))).toEqual([]);
+  });
+
+  it('nem a que o banco lança sem número: ela já vem com as cobranças dos próximos meses', () => {
+    expect(names(charges([...DATES, '2027-01-10']))).toEqual([]);
+    expect(names(charges([...DATES, '2027-01-10'], { paymentType: 'pix_credit' }))).toEqual([]);
+  });
+
+  it('e continua fora depois da última parcela, porque foi gravada antes da própria data', () => {
+    expect(names(charges(DATES, { createdAt: '2026-10-08T12:00:00.000Z' }))).toEqual([]);
+    // Gravada na data ou com até 3 dias de diferença: é uma cobrança comum.
+    expect(names(DATES.flatMap(date => charges([date], { createdAt: `${date.slice(0, 8)}07T12:00:00.000Z` })))).toEqual(['LOJA']);
+  });
+
+  it('a que parou de ser cobrada não é sugerida; o atraso de alguns dias ainda passa', () => {
+    expect(names(charges(DATES), '2027-01-24')).toEqual(['LOJA']);
+    expect(names(charges(DATES), '2027-01-25')).toEqual([]);
   });
 });
 
@@ -140,7 +180,7 @@ describe('detectSubscriptions — casos de borda', () => {
       expense({ name: 'X', date: '2026-01-25', amount: -10 }), // +24 dias
       expense({ name: 'X', date: '2026-02-18', amount: -10 }), // +24 dias
     ];
-    expect(detectSubscriptions(transactions, [])[0]?.frequency).toBe('monthly');
+    expect(detect(transactions, [])[0]?.frequency).toBe('monthly');
   });
 
   it('gap de 23 dias (abaixo do limite mensal e acima do semanal) não bate com nenhuma frequência', () => {
@@ -149,7 +189,7 @@ describe('detectSubscriptions — casos de borda', () => {
       expense({ name: 'X', date: '2026-01-24', amount: -10 }), // +23 dias
       expense({ name: 'X', date: '2026-02-16', amount: -10 }), // +23 dias
     ];
-    expect(detectSubscriptions(transactions, [])).toEqual([]);
+    expect(detect(transactions, [])).toEqual([]);
   });
 
   it('valor exatamente na borda da tolerância (15% da mediana) ainda é estável', () => {
@@ -158,7 +198,7 @@ describe('detectSubscriptions — casos de borda', () => {
       expense({ name: 'X', date: '2026-02-01', amount: -100 }),
       expense({ name: 'X', date: '2026-03-01', amount: -115 }), // +15% exatos da mediana (100)
     ];
-    expect(detectSubscriptions(transactions, [])).toHaveLength(1);
+    expect(detect(transactions, [])).toHaveLength(1);
   });
 
   it('valor um centavo além da tolerância já não é estável', () => {
@@ -167,7 +207,7 @@ describe('detectSubscriptions — casos de borda', () => {
       expense({ name: 'X', date: '2026-02-01', amount: -100 }),
       expense({ name: 'X', date: '2026-03-01', amount: -115.01 }),
     ];
-    expect(detectSubscriptions(transactions, [])).toEqual([]);
+    expect(detect(transactions, [])).toEqual([]);
   });
 });
 

@@ -6,12 +6,13 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import request from 'supertest';
 import { createTestApp } from './test/backend-test-utils.js';
+import { SYNC_VERSION } from './server/lib/pluggyClassify.js';
 
 const pluggy = vi.hoisted(() => ({
   fetchItem: vi.fn(),
   fetchAccount: vi.fn(),
   fetchAccounts: vi.fn(),
-  fetchTransactions: vi.fn(),
+  fetchAllTransactions: vi.fn(),
 }));
 // Construtor que devolve o objeto acima: o `new PluggyClient(...)` de server.js recebe o cliente de mentira.
 vi.mock('pluggy-sdk', () => ({ PluggyClient: class { constructor() { return pluggy; } } }));
@@ -21,7 +22,7 @@ const ACCOUNT = {
   id: 'acc-1', itemId: 'item-1', type: 'BANK', subtype: 'CHECKING_ACCOUNT', name: 'Conta Itaú',
   marketingName: 'Itaú', balance: 150.5, currencyCode: 'BRL',
 };
-const TX = { id: 'ptx-1', description: 'Mercado', amount: -42.1, date: new Date('2026-09-10T12:00:00Z'), category: 'Groceries' };
+const TX = { id: 'ptx-1', description: 'Mercado', amount: -42.1, date: new Date(), category: 'Groceries' }; // dentro do período lido
 const HOUR = 60 * 60 * 1000;
 // Erro do SDK quando a Pluggy recusa as chaves da API.
 const keysError = () => Object.assign(new Error('Response code 401 (Unauthorized)'), { response: { statusCode: 401 } });
@@ -45,7 +46,7 @@ describe('sincronização automática com a Pluggy (FIN-107)', () => {
 
   // Conexão do usuário A já registrada, com a hora da última sincronização.
   const addItem = (lastSyncAt, extra = {}) => prisma.pluggyItem.create({
-    data: { userId: userA, pluggyId: 'item-1', providerName: 'Itaú', status: 'UPDATED', lastSyncAt, ...extra },
+    data: { userId: userA, pluggyId: 'item-1', providerName: 'Itaú', status: 'UPDATED', lastSyncAt, syncVersion: SYNC_VERSION, ...extra },
   });
 
   beforeAll(async () => {
@@ -69,7 +70,7 @@ describe('sincronização automática com a Pluggy (FIN-107)', () => {
     pluggy.fetchItem.mockResolvedValue(ITEM);
     pluggy.fetchAccount.mockResolvedValue(ACCOUNT);
     pluggy.fetchAccounts.mockResolvedValue({ results: [ACCOUNT] });
-    pluggy.fetchTransactions.mockResolvedValue({ results: [TX], totalPages: 1 });
+    pluggy.fetchAllTransactions.mockResolvedValue([TX]);
     await prisma.transaction.deleteMany();
     await prisma.account.deleteMany();
     await prisma.pluggyItem.deleteMany();

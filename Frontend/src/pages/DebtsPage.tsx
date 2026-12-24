@@ -31,10 +31,9 @@ export function DebtsPage({ transactionsBase, debts, accounts, accountId, onChan
   const ids = accountIdsOf(accountId, accounts);
   const shownDebts = debts.filter(d => inAccounts(ids, d.accountId));
   const shownTransactions = transactionsBase.filter(t => inAccounts(ids, t.accountId));
-  // Faturas em real: dívidas e parcelas desta aba são somadas em real (FIN-076).
-  const billed = accounts.filter(a => a.type === 'credit' && a.pendingBill != null && currencyOf(a) === BASE_CURRENCY
-    && inAccounts(ids, a.id));
-  const cardBill = billed.length ? billed.reduce((s, a) => s + (a.pendingBill ?? 0), 0) : null;
+  // Tudo nesta aba é somado em real (FIN-076): da conta em outra moeda, a fatura pendente do cadastro fica de fora.
+  const shownAccounts = accounts.filter(a => inAccounts(ids, a.id))
+    .map(a => (currencyOf(a) === BASE_CURRENCY ? a : { ...a, pendingBill: undefined }));
 
   return (
     <>
@@ -62,10 +61,10 @@ export function DebtsPage({ transactionsBase, debts, accounts, accountId, onChan
 
       {/* FIN-094: mês de referência, vencimentos do mês e compras parceladas no cartão. */}
       <div id="debts-panel-due" role="tabpanel" aria-labelledby="debts-tab-due" hidden={tab !== 'due'}>
-        <InstallmentsPanel view="due" transactions={shownTransactions} debts={shownDebts} accounts={accounts} cardBill={cardBill}/>
+        <InstallmentsPanel view="due" transactions={shownTransactions} debts={shownDebts} accounts={shownAccounts}/>
       </div>
       <div id="debts-panel-purchases" role="tabpanel" aria-labelledby="debts-tab-purchases" hidden={tab !== 'purchases'}>
-        <InstallmentsPanel view="purchases" transactions={shownTransactions} debts={shownDebts} accounts={accounts} cardBill={cardBill}/>
+        <InstallmentsPanel view="purchases" transactions={shownTransactions} debts={shownDebts} accounts={shownAccounts}/>
       </div>
       <div id="debts-panel-manual" role="tabpanel" aria-labelledby="debts-tab-manual" hidden={tab !== 'manual'}>
         <DebtManager

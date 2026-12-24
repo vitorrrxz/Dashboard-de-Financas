@@ -4,9 +4,10 @@ import type { Account, Debt, Transaction } from '../types';
 import { todayISO } from '../utils/debts';
 import { formatDateBR, formatMonthLabel } from '../utils/dates';
 import { formatBRL } from '../utils/money';
+import { billDateOf, cardBills, cardsOf } from '../utils/cardBills';
 import {
   dueItemsInMonth, dueMonths, groupInstallmentPurchases, summarizeDueItems,
-  type DueItem, type InstallmentPurchase,
+  type CardInstallment, type DueItem, type InstallmentPurchase,
 } from '../utils/installments';
 import { MonthNavigator, MonthTotal } from './MonthNavigator';
 import { ColumnFilter } from './ColumnFilter';
@@ -15,13 +16,8 @@ import { countBy } from '../utils/transactions';
 interface InstallmentsPanelProps {
   transactions: Transaction[];
   debts: Debt[];
+  /** Só as contas do filtro: a fatura pendente de cada cartão daqui entra na do mês. */
   accounts: Account[];
-  /**
-   * Soma das faturas a pagar dos cartões do filtro (`pendingBill`, em reais), ou `null` se
-   * nenhum tem fatura. No mês corrente ela substitui a soma das parcelas: a fatura do banco
-   * tem também as compras à vista, assinaturas e estornos, que não são parcelas.
-   */
-  cardBill: number | null;
   /** Qual aba da página está aberta: vencimentos do mês ou compras parceladas no cartão. */
   view: 'due' | 'purchases';
 }
@@ -33,10 +29,12 @@ interface InstallmentsPanelProps {
  * mês, a lista de vencimentos desse mês e as compras parceladas no cartão, reagrupadas a
  * partir das parcelas que chegam como transações (ver `utils/installments.ts`).
  *
+ * A fatura é a mesma do Dashboard (ver `cardBills`), e cada parcela aparece no mês em que ela vence.
+ *
  * As compras parceladas são somente leitura: a fonte da verdade é o extrato do cartão, e
  * editá-las aqui divergiria do que a próxima sincronização traria.
  */
-export function InstallmentsPanel({ transactions, debts, accounts, cardBill, view }: InstallmentsPanelProps) {
+export function InstallmentsPanel({ transactions, debts, accounts, view }: InstallmentsPanelProps) {
   const today = todayISO();
   const currentMonth = today.slice(0, 7);
   const [month, setMonthState] = useState(currentMonth);
@@ -46,15 +44,22 @@ export function InstallmentsPanel({ transactions, debts, accounts, cardBill, vie
   const setMonth = (next: string) => { setMonthState(next); setStage(null); setStatus(null); };
 
   const purchases = useMemo(() => groupInstallmentPurchases(transactions, today), [transactions, today]);
-  const months = useMemo(() => dueMonths(purchases, debts, currentMonth), [purchases, debts, currentMonth]);
-  const items = useMemo(() => dueItemsInMonth(purchases, debts, month), [purchases, debts, month]);
+  const bills = useMemo(() => cardBills(transactions, accounts, today), [transactions, accounts, today]);
+  const dueDateOf = useMemo(() => {
+    const cards = cardsOf(accounts);
+    return (purchase: InstallmentPurchase, installment: CardInstallment) => billDateOf(installment, cards.get(purchase.accountId ?? ''));
+  }, [accounts]);
+  const months = useMemo(
+    () => [...new Set([...dueMonths(purchases, debts, currentMonth, dueDateOf), ...bills.map(b => b.month)])].sort().reverse(),
+    [purchases, debts, currentMonth, dueDateOf, bills]
+  );
+  const items = useMemo(() => dueItemsInMonth(purchases, debts, month, dueDateOf), [purchases, debts, month, dueDateOf]);
   const totals = useMemo(() => summarizeDueItems(items), [items]);
   const stageCounts = countBy(items, installmentStage);
   const statusCounts = countBy(items, item => dueStatus(item, today).label);
   const shown = items.filter(item =>
     (!stage || installmentStage(item) === stage) && (!status || dueStatus(item, today).label === status));
-  const showBill = month === currentMonth && cardBill !== null;
-  const card = showBill ? cardBill : totals.card;
+  const card = bills.filter(b => b.month === month).reduce((sum, b) => sum + b.amount, 0);
 
   const activeCount = purchases.filter(p => p.nextDate !== null).length;
   const accountName = (id?: string) => accounts.find(a => a.id === id)?.name;
@@ -89,7 +94,7 @@ export function InstallmentsPanel({ transactions, debts, accounts, cardBill, vie
       <div className="panel rounded-2xl p-4 flex flex-wrap items-end justify-between gap-4">
         <MonthNavigator id="debt-month" value={month} months={months} onChange={setMonth}/>
         <div className="flex flex-wrap items-end gap-6">
-          <MonthTotal label={showBill ? 'Fatura do cartão' : 'Parcelas do cartão'} value={card} color="var(--color-debt)"/>
+          <MonthTotal label="Fatura do cartão" value={card} color="var(--color-debt)"/>
           <MonthTotal label="Dívidas" value={totals.debt} color="var(--color-debt)"/>
           <MonthTotal label="Valor total" value={Math.round((card + totals.debt) * 100) / 100} color="var(--color-debt)"/>
         </div>
@@ -98,7 +103,10 @@ export function InstallmentsPanel({ transactions, debts, accounts, cardBill, vie
       {/* Vencimentos do mês */}
       <section className="panel rounded-2xl p-6">
         <div className="flex items-baseline justify-between gap-3 flex-wrap mb-4">
-          <h3 className="text-base font-medium text-white">Vencimentos de {formatMonthLabel(month)}</h3>
+          <div>
+            <h3 className="text-base font-medium text-white">Vencimentos de {formatMonthLabel(month)}</h3>
+            {card > totals.card && <p className="text-xs text-textMuted mt-1">Só as parcelas numeradas pelo banco. A fatura do cartão tem também as outras compras.</p>}
+          </div>
           {shown.length !== items.length && (
             <p className="text-xs text-textMuted">{shown.length} de {items.length} parcelas</p>
           )}
@@ -149,12 +157,12 @@ function installmentStage(item: DueItem): string {
 
 /**
  * Situação de uma parcela na lista do mês. Parcela de cartão "lançada" é a que já está numa
- * fatura (data até hoje); se essa fatura foi paga, só o extrato da conta corrente diz. Parcela
+ * fatura (lançamento até hoje); se essa fatura foi paga, só o extrato da conta corrente diz. Parcela
  * de dívida com data passada e ainda no cronograma está, por definição, vencida.
  */
 function dueStatus(item: DueItem, today: string): { label: string; className: string } {
   if (item.source === 'card') {
-    return item.date <= today
+    return item.chargedOn <= today
       ? { label: 'Lançada na fatura', className: 'text-textMuted' }
       : { label: 'A lançar', className: 'text-white' };
   }
@@ -212,7 +220,7 @@ function PurchaseCard({ purchase: p, accountName }: { purchase: InstallmentPurch
       <div className="flex items-start justify-between gap-3 mb-3">
         <div className="min-w-0">
           <h4 className="text-sm font-medium text-white truncate" title={p.name}>{p.name}</h4>
-          <p className="text-xs text-textMuted mt-0.5">{[accountName, p.category].filter(Boolean).join(' · ')}</p>
+          <p className="text-xs text-textMuted mt-0.5">{[p.isPix && 'PIX no crédito', accountName, p.category].filter(Boolean).join(' · ')}</p>
         </div>
         {done && <span className="text-xs px-2 py-0.5 rounded-full shrink-0" style={{ backgroundColor: 'var(--fg-6)' }}>Concluída</span>}
       </div>

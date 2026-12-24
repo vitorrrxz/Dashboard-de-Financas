@@ -1,6 +1,7 @@
 // Shared types for the finance dashboard
 
-export type PaymentType = 'debit' | 'credit' | 'pix' | 'pix_installment';
+/** 'pix_credit' = PIX no crédito, lançado na conta do cartão (à vista ou parcelado). */
+export type PaymentType = 'debit' | 'credit' | 'pix' | 'pix_installment' | 'pix_credit';
 
 export interface Transaction {
   id: string;
@@ -10,10 +11,17 @@ export interface Transaction {
   amount: number;
   accountId?: string;    // Link to an Account
   paymentType?: PaymentType;
+  /** Parcela da compra no cartão (3 de 10). Nulos quando não é parcelada ou não se sabe — ler por `installmentOf`. */
+  installmentNumber?: number | null;
+  totalInstallments?: number | null;
+  /** Mês de VENCIMENTO (YYYY-MM) da fatura em que o lançamento de cartão entra, informado pela Pluggy. Nulo quando não se sabe. */
+  billMonth?: string | null;
   externalId?: string;   // FITID do OFX (identificador estável do banco) — ver computeImportHash em server.js
   currency?: string;     // FIN-074 — ISO 4217; sempre a da conta vinculada (o servidor deriva). Ausente = BRL.
   /** PIX recebido que pagou este devedor (RecurringTransaction) — a baixa automática do servidor. */
   recurringId?: string | null;
+  /** Quando foi gravado no app (ISO date-time), que não é a data do lançamento. */
+  createdAt?: string;
 }
 
 export type AccountType = 'checking' | 'savings' | 'credit' | 'investment' | 'cash';

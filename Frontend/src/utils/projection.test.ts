@@ -35,6 +35,14 @@ describe('computeBalanceProjection', () => {
       .toEqual([1000, 2000]);
   });
 
+  it('o salário que já caiu na conta não entra de novo no mês corrente', () => {
+    const project = (receivedSalary: number) =>
+      computeBalanceProjection(100, salary({ amount: 500 }), [], { from: FROM, months: 2, receivedSalary }).map(x => x.balance);
+    expect(project(500)).toEqual([100, 600]);
+    expect(project(200)).toEqual([400, 900]);
+    expect(project(900)).toEqual([100, 600]);
+  });
+
   it('as receitas extras entram no mês delas', () => {
     const extras = [
       { name: 'PLR', amount: 300, month: '2026-06', half: 1 as const, yearly: false },
@@ -44,10 +52,10 @@ describe('computeBalanceProjection', () => {
     expect(p.map(x => x.salaryDelta)).toEqual([1300, 1500, 1000]);
   });
 
-  it('a fatura atual do cartão sai no primeiro mês e as parcelas futuras no mês delas', () => {
+  it('cada fatura do cartão sai no mês em que vence; a de depois do horizonte não entra', () => {
     const p = computeBalanceProjection(1000, NO_SALARY, [], {
-      from: FROM, months: 3, currentBill: 200,
-      cardInstallments: [{ date: '2026-06-20', amount: 50 }, { date: '2026-07-20', amount: 50 }, { date: '2026-12-20', amount: 50 }],
+      from: FROM, months: 3,
+      cardBills: [{ date: '2026-06-05', amount: 200 }, { date: '2026-06-20', amount: 50 }, { date: '2026-07-20', amount: 50 }, { date: '2026-12-20', amount: 50 }],
     });
     expect(p.map(x => x.debtDelta)).toEqual([250, 50, 0]);
     expect(p.map(x => x.balance)).toEqual([750, 700, 700]);
@@ -86,7 +94,7 @@ describe('computeBalanceProjection', () => {
 
   it('combina saldo atual, salário e dívidas: cada mês soma a sobra (salário − dívidas)', () => {
     const p = computeBalanceProjection(2000, salary({ amount: 500 }), [debt({ monthlyPayment: 100, nextDueDate: '2026-06-10' })], {
-      from: FROM, months: 2, currentBill: 200,
+      from: FROM, months: 2, cardBills: [{ date: '2026-06-20', amount: 200 }],
     });
     // Junho: +500 −100 −200 = +200; julho: +500 −100 = +400.
     expect(p.map(x => x.balance)).toEqual([2200, 2600]);

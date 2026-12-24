@@ -9,31 +9,33 @@ import { describeConversion, type ExchangeRates } from '../utils/currency';
 import { describeHoldings, type InvestmentHoldings } from '../utils/investments';
 import type { BudgetProgress } from '../utils/budget';
 import type { ProjectionPoint } from '../utils/projection';
-import type { ByPaymentType, FinancialStats } from '../hooks/useFinancialStats';
+import type { CardPeriod, FinancialStats } from '../hooks/useFinancialStats';
 import type { Account, ExtraIncome, Salary, SalaryFrequency } from '../types';
 import type { Tab } from '../App';
+import { AmountLines } from '../components/AmountLines';
 import { AccountOptions } from '../components/AccountFilter';
 import { FormField } from '../components/shared/FormField';
 import { MonthNavigator } from '../components/MonthNavigator';
+import { RealizedPanel } from '../components/RealizedPanel';
 import { biweeklyLeftovers, extrasInMonth, salaryPerMonth, sumExtras } from '../utils/salary';
-import { dateInMonth, daysInMonth, formatMonthLabel } from '../utils/dates';
-import { balanceTone, formatBRL } from '../utils/money';
-import { HIDDEN_VALUE, valuesHidden } from '../utils/privacy';
+import { DAYS_FROM_CLOSING_TO_DUE, daysInMonth, formatDateBR, formatMonthLabel } from '../utils/dates';
+import { balanceTone } from '../utils/money';
+import { axisMoney, axisMoneyAbs, fmt, monthNameOf, signed } from '../utils/dashboardFormat';
+import { todayISO } from '../utils/debts';
+import { foldCategories, type CategoryAmount } from '../utils/realized';
 import { categoryColor, categoryDot } from '../utils/categories';
 import { niceTicks } from '../utils/chart';
 import { useChartAnimation } from '../hooks/useMediaQuery';
 
-/** "R$ 1.234,56" com espaço que não quebra: o valor nunca se separa do símbolo numa linha estreita. */
-const fmt = (v: number) => formatBRL(v).replace(' ', ' ');
-/** Valor com sinal: "−R$ 12,00" quando negativo — o sinal mora no texto, não só na cor. */
-const signed = (v: number) => `${v < 0 ? '−' : ''}${fmt(v)}`;
-/** Eixo em milhares: "2 mil", "−1,5 mil". */
-const axisMoney = (v: number) => (v === 0 ? '0' : valuesHidden() ? HIDDEN_VALUE : `${(v / 1000).toLocaleString('pt-BR', { maximumFractionDigits: 1 })} mil`);
-
 /** Atualização de estado que escolhe `name`, ou desfaz a escolha se ele já estava escolhido. */
 const togglingTo = (name: string) => (current: string | null) => (current === name ? null : name);
 
-type CategorySlice = FinancialStats['expenseByCategoryByMonth'][string][number];
+/** Categorias no anel; as menores se somam numa fatia só. */
+const TOP_CATEGORIES = 6;
+const REST_COLOR = 'var(--chart-muted)';
+
+/** Fatia do anel; `rest` é a soma das categorias menores. */
+type CategorySlice = CategoryAmount & { rest?: boolean };
 
 /**
  * Anel do "Gastos por categoria". Fica isolado e memoizado de propósito: o Recharts recria as
@@ -57,7 +59,7 @@ const CategoryDonut = memo(function CategoryDonut({ data, animation, onHover, on
           onMouseLeave={() => onHover(null)}
           onClick={(_, i) => { const name = data[i]?.name; if (name) onPick(togglingTo(name)); }}>
           {data.map((e, i) => (
-            <Cell key={e.name} fill={categoryColor(e.name)}
+            <Cell key={e.name} fill={e.rest ? REST_COLOR : categoryColor(e.name)}
               className={`cat-slice cat-slice-${i} cursor-pointer [transform-box:view-box] origin-center transition-[transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`}/>
           ))}
         </Pie>
@@ -91,7 +93,7 @@ function PayRuler({ label, detail, pay, owed, scale }: { label: string; detail: 
         </p>
       </div>
       <div className="relative h-2" role="img"
-        aria-label={`${label}: recebe ${fmt(pay)}, dívidas ${fmt(owed)}, ${left < 0 ? 'faltam' : 'sobram'} ${fmt(left)}`}>
+        aria-label={`${label}: recebe ${fmt(pay)}, compromissos ${fmt(owed)}, ${left < 0 ? 'faltam' : 'sobram'} ${fmt(left)}`}>
         <div className="absolute inset-y-0 left-0 rounded-full" style={{ width: pct(pay), backgroundColor: 'var(--ruler-free)' }} />
         <div className="absolute inset-y-0 left-0 rounded-l-full" style={{ width: pct(Math.min(owed, pay)), backgroundColor: 'var(--color-debt)' }} />
         {owed > pay && (
@@ -100,24 +102,6 @@ function PayRuler({ label, detail, pay, owed, scale }: { label: string; detail: 
       </div>
       <p className="text-xs text-textMuted mt-1.5">{detail}</p>
     </div>
-  );
-}
-
-/** Divisão de um total por forma de pagamento — linhas pequenas, valores alinhados à direita. */
-function PaymentTypeBreakdown({ values, tone = 'text-white' }: { values: ByPaymentType; tone?: string }) {
-  return (
-    <dl className="mt-2 space-y-0.5 text-[13px]">
-      {([
-        ['Débito e PIX', values.debitPix],
-        ['Crédito à vista', values.credit],
-        ['Crédito parcelado', values.installment],
-      ] as const).map(([label, value]) => (
-        <div key={label} className="flex justify-between gap-2 whitespace-nowrap">
-          <dt className="text-textMuted">{label}</dt>
-          <dd className={value === 0 ? 'text-textMuted' : tone}>{fmt(value)}</dd>
-        </div>
-      ))}
-    </dl>
   );
 }
 
@@ -193,8 +177,8 @@ function ExtraIncomeDialog({ initial, isNew, payDay, biweekly, onConfirm, onClos
   );
 }
 
-/** `month` (YYYY-MM) é o mês corrente; `extras` são as receitas extras que caem nele. */
-function SalaryCell({ salary, monthly, month, extras, onSave }: { salary: Salary; monthly: number; month: string; extras: ExtraIncome[]; onSave: (s: Salary) => Promise<void> }) {
+/** `month` (YYYY-MM) é o mês do Dashboard; `extras`, as receitas extras que caem nele; `received`, o salário que já entrou; `debtors`, o que os devedores pagam no mês. */
+function SalaryCell({ salary, monthly, month, extras, received, debtors, onSave }: { salary: Salary; monthly: number; month: string; extras: ExtraIncome[]; received: number; debtors: number; onSave: (s: Salary) => Promise<void> }) {
   const [editing, setEditing] = useState(false);
   const [amount, setAmount] = useState('');
   const [secondAmount, setSecondAmount] = useState('');
@@ -305,43 +289,60 @@ function SalaryCell({ salary, monthly, month, extras, onSave }: { salary: Salary
     );
   }
 
+  const debtorLine = debtors > 0 ? [{ label: 'Devedores', value: debtors }] : [];
+
   // Sem salário, um botão para inseri-lo; depois, o lápis para editar.
   if (salaryPerMonth(salary) === 0) {
     return (
       <div>
-        <p className="text-sm text-textMuted">Salário do mês</p>
+        <p className="text-sm text-textMuted">Entradas previstas</p>
         <button type="button" onClick={startEdit}
           className="h-9 px-4 mt-2 rounded-md bg-primary text-on-accent text-sm font-medium hover:opacity-90 transition-opacity">
           Inserir salário
         </button>
-        <p className="text-xs text-textMuted mt-2">Informe o salário para calcular a sobra</p>
+        <p className="text-xs text-textMuted mt-2">Informe o salário para calcular a previsão</p>
+        <AmountLines rows={debtorLine} className="mt-2" />
       </div>
     );
   }
 
+  const biweekly = salary.frequency === 'biweekly';
   return (
     <div>
       <div className="flex items-center justify-between gap-2">
-        <p className="text-sm text-textMuted">Salário do mês</p>
+        <p className="text-sm text-textMuted">Entradas previstas</p>
         <button type="button" onClick={startEdit} aria-label="Editar salário"
           className="p-1 -m-1 rounded-md text-textMuted hover:text-white hover:bg-white/[0.06] transition-colors">
           <Pencil size={13}/>
         </button>
       </div>
-      <p className={`text-[22px] leading-8 font-bold ${monthly === 0 ? 'text-textMuted' : 'text-teal-400'}`}>{fmt(monthly)}</p>
-      <p className="text-xs text-textMuted mt-1">
-        {salary.frequency === 'biweekly'
-            ? `Quinzenal, dias ${salary.payDay} e ${salary.payDay + 15} · ${salary.amount === salary.secondAmount
-              ? `2 × ${fmt(salary.amount)}` : `${fmt(salary.amount)} + ${fmt(salary.secondAmount)}`}`
-            : 'Mensal'}
-      </p>
-      {extras.map((extra, i) => (
-        <p key={i} className="text-xs text-teal-400 mt-0.5">
-          + {extra.name} {fmt(extra.amount)}{salary.frequency === 'biweekly' ? ` no dia ${extra.half === 1 ? salary.payDay : salary.payDay + 15}` : ''}
+      <p className={`text-[22px] leading-8 font-bold ${monthly + debtors === 0 ? 'text-textMuted' : 'text-teal-400'}`}>{fmt(monthly + debtors)}</p>
+      <AmountLines className="mt-2" rows={[
+        ...(biweekly
+          ? [{ label: `Salário informado, dia ${salary.payDay}`, value: salary.amount }, { label: `Salário informado, dia ${salary.payDay + 15}`, value: salary.secondAmount }]
+          : [{ label: 'Salário informado', value: salary.amount }]),
+        ...extras.map(extra => ({
+          label: `${extra.name}${biweekly ? `, dia ${extra.half === 1 ? salary.payDay : salary.payDay + 15}` : ''}`, value: extra.amount,
+        })),
+        ...debtorLine,
+      ]} />
+      {received > 0 && (
+        <p className="text-xs text-textMuted mt-2">
+          Do salário, {fmt(received)} já caiu na conta e está em "Entrou". Previsto e realizado não se somam.
         </p>
-      ))}
+      )}
     </div>
   );
+}
+
+/** De que compras é a fatura do mês, para o número poder ser conferido. */
+function describeCardPeriod(period: CardPeriod | null): string {
+  if (!period) return 'compras do ciclo de cada cartão';
+  if (period.basis === 'bank') return 'os lançamentos que o banco colocou nela';
+  const dayMonth = (iso: string) => formatDateBR(iso, { day: '2-digit', month: '2-digit' });
+  const days = `compras de ${dayMonth(period.start)} a ${dayMonth(period.end)}`;
+  if (period.basis === 'estimated') return `${days}, com o fechamento estimado em ${DAYS_FROM_CLOSING_TO_DUE} dias antes do vencimento`;
+  return period.basis === 'calendar' ? `${days}, por falta dos dias de vencimento e fechamento no cadastro do cartão` : days;
 }
 
 interface DashboardPageProps {
@@ -378,9 +379,9 @@ interface DashboardPageProps {
 }
 
 /**
- * Visão geral. A pergunta da tela: quanto sobra deste mês depois do cartão e das parcelas? A
- * resposta é o maior número e vem primeiro, com a régua de cada pagamento ao lado; saldos, fluxo,
- * categorias, projeção e orçamento respondem às perguntas seguintes, nessa ordem.
+ * Visão geral, em duas metades que nunca se somam: o que já aconteceu no mês (entrou, saiu, sobrou, para
+ * onde foi — `stats.realized`) e a previsão (salário informado menos fatura, parcelas e recorrências).
+ * Saldos, projeção e orçamento vêm depois. Num mês que ainda não começou, só há previsão.
  */
 export function DashboardPage({
   accounts, dashboardAccountId, onChangeDashboardAccount, stats, overBudget, budgetProgress, month, months, onChangeMonth,
@@ -392,16 +393,17 @@ export function DashboardPage({
   // Donut de categorias: passar o mouse destaca a fatia; clicar fixa o destaque (clicar de novo solta).
   const [hoveredCategory, setHoveredCategory] = useState<string | null>(null);
   const [pickedCategory, setPickedCategory] = useState<string | null>(null);
+  const [showAllCategories, setShowAllCategories] = useState(false);
   const togglePicked = (name: string) => setPickedCategory(togglingTo(name));
-  const monthName = formatMonthLabel(month).split('/')[0].toLowerCase();
+  const monthName = monthNameOf(month);
   const monthExtras = useMemo(() => extrasInMonth(salary, month), [salary, month]);
   const monthlySalary = salaryPerMonth(salary) + sumExtras(monthExtras);
-  // Tudo o que se deve no mês é dívida: compras no cartão (à vista e parcelas) + parcelas cadastradas.
+  // Compromissos do mês: a fatura que vence nele, as parcelas cadastradas e as recorrências.
   const monthDebts = stats.monthCardExpense + stats.monthDebtPayments + stats.monthRecurring;
-  // Entradas do mês: salário + recorrências de receita (Devedores).
+  // Entradas previstas: salário + recorrências de receita (Devedores).
   const debtorsIncome = stats.monthRecurringIncome;
   const monthlyIncome = monthlySalary + debtorsIncome;
-  // Sobra = entradas − dívidas do mês. As despesas do mês são só informativas (o total gasto).
+  // Sobra prevista = entradas previstas − compromissos. O realizado não entra nesta conta.
   const leftover = monthlyIncome - monthDebts;
   const monthDays = daysInMonth(Number(month.slice(0, 4)), Number(month.slice(5, 7)));
 
@@ -409,40 +411,61 @@ export function DashboardPage({
   // O texto de cada uma (`detail`) é montado na hora de desenhar, para seguir o "esconder valores".
   const rulers = useMemo(() => {
     if (salary.frequency !== 'biweekly') {
-      return [{ label: `Salário de ${monthName}`, owedLabel: 'dívidas do mês', pay: monthlyIncome, owed: monthDebts }];
+      return [{ label: `Salário de ${monthName}`, owedLabel: 'compromissos', pay: monthlyIncome, owed: monthDebts }];
     }
     const halves = biweeklyLeftovers(salary, stats.monthOutflows, monthDays, monthExtras, stats.monthInflows);
     return halves.map((h, i) => {
       const until = i === 0 ? `até o dia ${halves[1].day - 1}` : 'até o fim do mês';
-      return { label: `Pagamento do dia ${h.day}`, owedLabel: `dívidas ${until}:`, pay: h.pay, owed: h.pay - h.leftover };
+      return { label: `Pagamento do dia ${h.day}`, owedLabel: `compromissos ${until}`, pay: h.pay, owed: h.pay - h.leftover };
     });
   }, [salary, stats.monthOutflows, stats.monthInflows, monthDays, monthExtras, monthName, monthDebts, monthlyIncome]);
   const rulerScale = Math.max(...rulers.map(r => Math.max(r.pay, r.owed)));
 
-  // Fluxo diário: cada dia do mês, com zero nos dias sem lançamento (o eixo é tempo).
-  const dailyFlow = useMemo(() => {
-    const byKey = new Map(stats.dailyEvolution.map(d => [d.name, d.balance]));
-    return Array.from({ length: monthDays }, (_, i) => {
-      const iso = dateInMonth(month, i + 1);
-      return { name: `${iso.slice(8, 10)}/${iso.slice(5, 7)}`, balance: byKey.get(`${iso.slice(5, 7)}/${iso.slice(8, 10)}`) ?? 0 };
-    });
-  }, [stats.dailyEvolution, month, monthDays]);
-  const flowData = chartPeriod === 'daily' ? dailyFlow : stats.balanceByMonth;
-  const flowTicks = niceTicks(flowData.map(d => d.balance));
+  const { realized } = stats;
+  const started = realized.until !== null;
+  // Entradas para cima e saídas para baixo do zero, no mesmo eixo.
+  const flowData = useMemo(
+    () => (chartPeriod === 'daily' ? realized.flowByDay : realized.flowByMonth).map(d => ({ ...d, expense: -d.expense })),
+    [chartPeriod, realized]
+  );
+  const flowTicks = niceTicks(flowData.flatMap(d => [d.income, d.expense]));
   const projectionTicks = niceTicks(projection.map(p => p.balance));
 
-  const categories = stats.expenseByCategoryByMonth[month] ?? [];
-  const categoryTotal = categories.reduce((s, c) => s + c.amount, 0);
+  // O total é sempre o de tudo o que saiu; as categorias pequenas ficam numa linha só, que abre a lista inteira.
+  const { slices, rest } = useMemo(() => {
+    const { top, rest: folded } = foldCategories(realized.expenseByCategory, TOP_CATEGORIES);
+    const all: CategorySlice[] = folded && folded.amount > 0 ? [...top, { name: `Outras ${folded.count} categorias`, amount: folded.amount, rest: true }] : top;
+    return { slices: all, rest: folded };
+  }, [realized]);
+  const listed: CategorySlice[] = showAllCategories ? realized.expenseByCategory
+    : rest && rest.amount <= 0 ? [...slices, { name: `Outras ${rest.count} categorias`, amount: rest.amount, rest: true }] : slices;
+  const categoryTotal = realized.expense;
   const categoryShare = (amount: number) =>
-    categoryTotal > 0 ? `${((amount / categoryTotal) * 100).toLocaleString('pt-BR', { maximumFractionDigits: 0 })}%` : '—';
-  const activeIndex = categories.findIndex(c => c.name === (hoveredCategory ?? pickedCategory));
-  const activeCategory = categories[activeIndex];
+    categoryTotal > 0 && amount > 0 ? `${((amount / categoryTotal) * 100).toLocaleString('pt-BR', { maximumFractionDigits: 0 })}%` : '';
+  // "+R$ 50,00": a diferença da categoria para o mesmo período do mês anterior.
+  const categoryDelta = (c: CategorySlice) => {
+    if (!realized.previous || c.rest) return null;
+    const diff = Math.round((c.amount - (realized.previous.expenseByCategory[c.name] ?? 0)) * 100) / 100;
+    return diff === 0 ? 'igual' : `${diff > 0 ? '+' : '−'}${fmt(diff)}`;
+  };
+  const activeIndex = slices.findIndex(c => c.name === (hoveredCategory ?? pickedCategory));
+  const activeCategory = slices[activeIndex];
+  // Valor de seis dígitos ("R$ 123.456,78") encostaria no anel: letra um passo menor.
+  const donutValue = signed(activeCategory ? activeCategory.amount : categoryTotal);
   const hasProjection = projection.some(p => p.salaryDelta > 0 || p.debtDelta > 0);
-  const finding = monthlyIncome === 0
-    ? 'Informe o salário para ver quanto sobra depois das dívidas do mês.'
-    : leftover < 0
-      ? `As dívidas de ${monthName} passam as entradas em ${fmt(leftover)}.`
-      : `Sobram ${fmt(leftover)} de ${monthName} depois do cartão, das parcelas e das recorrências.`;
+
+  const upTo = realized.partial && realized.until ? `Até o dia ${Number(realized.until.slice(8, 10))}` : `Em ${monthName}`;
+  const spentDiff = realized.previous ? realized.expense - realized.previous.expense : 0;
+  const finding = !started
+    ? monthlyIncome === 0
+      ? 'Informe o salário para ver quanto fica livre depois dos compromissos do mês.'
+      : leftover < 0
+        ? `Os compromissos de ${monthName} passam as entradas previstas em ${fmt(leftover)}.`
+        : `Depois da fatura, das parcelas e das recorrências, ficam livres ${fmt(leftover)} em ${monthName}.`
+    : !realized.hasData
+      ? `Nenhum lançamento em ${monthName} ainda.`
+      : `${upTo}, ${realized.balance < 0 ? `saiu ${fmt(realized.balance)} a mais do que entrou` : `sobraram ${fmt(realized.balance)} do que entrou`}${
+        Math.abs(spentDiff) >= 0.01 ? `, e você gastou ${fmt(spentDiff)} a ${spentDiff > 0 ? 'mais' : 'menos'} que no ${realized.partial ? 'mesmo período do ' : ''}mês anterior` : ''}.`;
 
   return (
     <>
@@ -485,13 +508,13 @@ export function DashboardPage({
               <span className="text-white">: {stats.overdueDebts.map(d => d.name).join(', ')}</span>
             </button>
           )}
-          {/* FIN-047 */}
+          {/* FIN-047: o estouro é sempre do mês corrente, mesmo com outro mês na tela. */}
           {overBudget.length > 0 && (
             <button type="button" onClick={() => onNavigate('budgets')}
               className="w-full text-left text-sm px-3 py-2 rounded-md border bg-card hover:bg-white/[0.02] transition-colors"
               style={{ borderColor: 'color-mix(in srgb, var(--color-red-500) 35%, transparent)' }}>
               <span className="text-red-400 font-medium">
-                {overBudget.length === 1 ? '1 orçamento estourado' : `${overBudget.length} orçamentos estourados`}
+                {overBudget.length === 1 ? '1 orçamento estourado' : `${overBudget.length} orçamentos estourados`} em {monthNameOf(todayISO())}
               </span>
               <span className="text-white">: {overBudget.map(b => b.category).join(', ')}</span>
             </button>
@@ -521,24 +544,154 @@ export function DashboardPage({
         </section>
       ) : (
         <div className="space-y-3">
-          {/* ── O mês: a sobra, a régua de cada pagamento, e de onde vêm os números. ── */}
-          <section aria-labelledby="month-title" className="panel rounded-2xl">
+          {/* ── O realizado: entrou − saiu = sobrou, e a comparação com o mês anterior. ── */}
+          {started && (
+            <RealizedPanel realized={realized} monthName={monthName}
+              onShowIncome={() => { onFilterTransactions('income'); onNavigate('transactions'); }}
+              onShowExpenses={() => { onFilterTransactions('expense'); onNavigate('transactions'); }}/>
+          )}
+
+          {/* ── Para onde foi o dinheiro, e quando entrou e saiu. Com a lista inteira aberta, ou sem lançamentos, os painéis não se esticam. ── */}
+          {started && <div className={`grid gap-3 xl:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] ${showAllCategories || !realized.hasData ? 'items-start' : ''}`}>
+            <section aria-labelledby="category-title" className="panel rounded-2xl p-5 md:p-6 min-w-0 @container">
+              <h2 id="category-title" className="text-base font-medium text-white mb-4">Para onde foi o dinheiro</h2>
+              {realized.expenseByCategory.length === 0 ? (
+                <p className="text-sm text-textMuted py-3 px-3 rounded-md border border-dashed border-[var(--control)]">
+                  Nenhum gasto neste mês.
+                </p>
+              ) : (
+                <div className="flex flex-col @md:flex-row gap-5 @md:gap-6 items-center @md:items-start">
+                  <div className="relative w-36 h-36 shrink-0">
+                    <style>{activeIndex < 0 ? '' :
+                      `.cat-slice:not(.cat-slice-${activeIndex}){opacity:.35}.cat-slice-${activeIndex}{transform:scale(1.08)}`}</style>
+                    <CategoryDonut data={slices} animation={chartAnimation}
+                      onHover={setHoveredCategory} onPick={setPickedCategory}/>
+                    <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none text-center">
+                      <span className="text-xs text-textMuted truncate max-w-[92px]">{activeCategory ? activeCategory.name : 'Saiu'}</span>
+                      <span className={`font-bold text-white ${donutValue.length > 11 ? 'text-xs' : 'text-sm'}`}>{donutValue}</span>
+                      {activeCategory && <span className="text-xs text-textMuted">{categoryShare(activeCategory.amount)}</span>}
+                    </div>
+                  </div>
+                  <div className="w-full min-w-0">
+                    <table className="w-full text-[13px]">
+                      <caption className="sr-only">Gastos por categoria</caption>
+                      <thead className={realized.previous ? 'text-xs text-textMuted' : 'sr-only'}>
+                        <tr>
+                          <th scope="col" colSpan={2} className="font-normal text-left pb-1">Categoria</th>
+                          <th scope="col" className="font-normal text-right pb-1 pr-2 whitespace-nowrap">Valor{realized.previous && <span className="@md:hidden"> e diferença</span>}</th>
+                          {realized.previous && <th scope="col" className="hidden @md:table-cell font-normal text-right pb-1 pr-2">Diferença</th>}
+                          <th scope="col" className="font-normal pb-1"><span className="sr-only">Parte do total</span></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {listed.map(c => {
+                          const delta = categoryDelta(c);
+                          return (
+                            <tr key={c.name} onMouseEnter={() => setHoveredCategory(c.name)} onMouseLeave={() => setHoveredCategory(null)}
+                              className={`align-top transition-opacity ${activeCategory && c.name !== activeCategory.name ? 'opacity-40' : ''}`}>
+                              <td className="py-1 pr-2 w-3">
+                                <span className="block w-2 h-2 mt-1.5 rounded-full" style={c.rest ? { backgroundColor: REST_COLOR } : categoryDot(c.name)}/>
+                              </td>
+                              <td className="py-1 pr-2 text-white truncate max-w-0 w-full">
+                                <button type="button" aria-pressed={pickedCategory === c.name} onClick={() => togglePicked(c.name)}
+                                  onFocus={() => setHoveredCategory(c.name)} onBlur={() => setHoveredCategory(null)}
+                                  className="w-full text-left truncate rounded-sm">
+                                  {c.name}
+                                </button>
+                              </td>
+                              <td className="py-1 pr-2 text-right text-white whitespace-nowrap">
+                                {signed(c.amount)}
+                                {delta && <span className="@md:hidden block text-xs text-textMuted">{delta}</span>}
+                              </td>
+                              {realized.previous && <td className="hidden @md:table-cell py-1 pr-2 text-right text-textMuted whitespace-nowrap">{delta}</td>}
+                              <td className="py-1 text-right text-textMuted whitespace-nowrap">{categoryShare(c.amount)}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                    {rest && (
+                      <button type="button" aria-expanded={showAllCategories} onClick={() => setShowAllCategories(v => !v)}
+                        className="mt-2 text-xs font-medium text-accent hover:underline">
+                        {showAllCategories ? 'Mostrar menos' : `Ver todas as ${realized.expenseByCategory.length} categorias`}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            <section aria-labelledby="flow-title" className="panel rounded-2xl p-5 md:p-6 min-w-0">
+              <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
+                <h2 id="flow-title" className="text-base font-medium text-white">Entradas e saídas</h2>
+                <div role="group" aria-label="Período" className="flex p-0.5 rounded-md bg-white/[0.06]">
+                  {([['daily', 'Dias do mês'], ['all', 'Por mês']] as const).map(([value, label]) => (
+                    <button key={value} type="button" aria-pressed={chartPeriod === value} onClick={() => onChangeChartPeriod(value)}
+                      className={`h-7 px-3 text-xs rounded transition-colors ${chartPeriod === value ? 'bg-card text-white font-medium' : 'text-textMuted hover:text-white'}`}>
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {flowData.every(d => d.income === 0 && d.expense === 0) ? (
+                <p className="text-sm text-textMuted py-3 px-3 rounded-md border border-dashed border-[var(--control)]">
+                  Nenhum lançamento {chartPeriod === 'daily' ? 'neste mês' : 'até aqui'}.
+                </p>
+              ) : (<>
+              <div className="h-[272px] xl:h-56">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={flowData} stackOffset="sign" margin={{ top: 10, right: 16, left: 0, bottom: 0 }}>
+                    <CartesianGrid vertical={false}/>
+                    <XAxis dataKey="name" axisLine={false} tickLine={false} interval="equidistantPreserveStart" minTickGap={10} tickMargin={6}/>
+                    <YAxis axisLine={false} tickLine={false} tickFormatter={axisMoneyAbs} width={60} ticks={flowTicks} domain={[flowTicks[0], flowTicks[flowTicks.length - 1]]} interval={0}/>
+                    <ReferenceLine y={0} stroke="var(--chart-axis)" strokeOpacity={0.6}/>
+                    <RechartsTooltip {...tooltipStyle} formatter={(v, name) => [fmt(Number(v)), name === 'Saiu' && Number(v) > 0 ? 'Estornado no cartão' : name]}/>
+                    <Bar dataKey="income" name="Entrou" stackId="flow" fill="var(--color-accent)" radius={[3, 3, 0, 0]} maxBarSize={chartPeriod === 'daily' ? 14 : 24} {...chartAnimation}/>
+                    <Bar dataKey="expense" name="Saiu" stackId="flow" fill="var(--color-red-500)" radius={[3, 3, 0, 0]} maxBarSize={chartPeriod === 'daily' ? 14 : 24} {...chartAnimation}/>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+              <p className="text-xs text-textMuted mt-2 flex flex-wrap items-center gap-x-4 gap-y-1">
+                <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: 'var(--color-accent)' }}/>Entrou (para cima)</span>
+                <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: 'var(--color-red-500)' }}/>Saiu (para baixo)</span>
+                <span>
+                  Transferências entre suas contas e pagamento de fatura não contam.
+                  {chartPeriod === 'all' && realized.partial && realized.until && ` ${monthName[0].toUpperCase()}${monthName.slice(1)} vai até o dia ${Number(realized.until.slice(8, 10))}.`}
+                </span>
+              </p>
+              {/* A tabela por dentro de um bloco escondido: `sr-only` direto nela não limita a altura. */}
+              <div className="sr-only"><table>
+                <caption>Entradas e saídas por {chartPeriod === 'daily' ? 'dia' : 'mês'}</caption>
+                <thead><tr><th scope="col">Período</th><th scope="col">Entrou</th><th scope="col">Saiu</th></tr></thead>
+                <tbody>
+                  {flowData.filter(d => d.income !== 0 || d.expense !== 0).map(d => (
+                    <tr key={d.name}><th scope="row">{d.name}</th><td>{fmt(d.income)}</td><td>{signed(-d.expense)}</td></tr>
+                  ))}
+                </tbody>
+              </table></div>
+              </>)}
+            </section>
+          </div>}
+
+          {/* ── A previsão: a sobra, a régua de cada pagamento, e de onde vêm os números. ── */}
+          <section aria-labelledby="plan-title" className="panel rounded-2xl">
             <div className="p-5 md:p-6 grid gap-6 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-10">
               <div>
-                <h2 id="month-title" className="text-sm text-textMuted">Sobra de {monthName}</h2>
-                <p className={`text-[32px] leading-10 font-bold tracking-tight mt-1 ${monthlyIncome === 0 ? 'text-textMuted' : balanceTone(leftover)}`}>
-                  {signed(leftover)}
+                <h2 id="plan-title" className="text-base font-medium text-white">Previsto para {monthName}</h2>
+                <p className="text-sm text-textMuted mt-3">{leftover < 0 ? 'Falta para os compromissos' : 'Livre depois dos compromissos'}</p>
+                <p className={`text-[28px] leading-9 font-bold tracking-tight ${monthlyIncome === 0 ? 'text-textMuted' : balanceTone(leftover)}`}>
+                  {fmt(leftover)}
                 </p>
                 <p className="text-sm text-textMuted mt-1">
-                  Salário {fmt(monthlySalary)}{debtorsIncome > 0 && <> + devedores {fmt(debtorsIncome)}</>} − dívidas do mês {fmt(monthDebts)}
+                  Entradas previstas {fmt(monthlyIncome)} − compromissos {fmt(monthDebts)}. Gastos do dia a dia em PIX e débito não estão descontados.
                 </p>
               </div>
               <div className="space-y-4 lg:pt-1">
                 {rulers.map(({ owedLabel, ...r }) => (
-                  <PayRuler key={r.label} {...r} detail={`Recebe ${fmt(r.pay)} · ${owedLabel} ${fmt(r.owed)}`} scale={rulerScale} />
+                  <PayRuler key={r.label} {...r} detail={`Recebe ${fmt(r.pay)} · ${owedLabel}: ${fmt(r.owed)}`} scale={rulerScale} />
                 ))}
                 <p className="text-xs text-textMuted flex items-center gap-x-4 gap-y-1 flex-wrap">
-                  <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: 'var(--color-debt)' }}/>Comprometido com dívidas</span>
+                  <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: 'var(--color-debt)' }}/>Comprometido</span>
                   <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: 'var(--ruler-free)' }}/>Livre</span>
                   {rulers.some(r => r.owed > r.pay) && (
                     <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: 'var(--color-red-500)' }}/>Além do salário</span>
@@ -546,21 +699,19 @@ export function DashboardPage({
                 </p>
               </div>
             </div>
-            <div className="grid lg:grid-cols-3 border-t border-white/[0.07] divide-y lg:divide-y-0 lg:divide-x divide-white/[0.07]">
+            <div className="grid lg:grid-cols-2 border-t border-white/[0.07] divide-y lg:divide-y-0 lg:divide-x divide-white/[0.07]">
               <div className="p-5 md:px-6">
-                <SalaryCell salary={salary} monthly={monthlySalary} month={month} extras={monthExtras} onSave={onSaveSalary} />
+                <SalaryCell salary={salary} monthly={monthlySalary} month={month} extras={monthExtras} received={realized.salaryReceived} debtors={debtorsIncome} onSave={onSaveSalary} />
               </div>
-              <button type="button" onClick={() => onNavigate('debts')} className="p-5 md:px-6 text-left hover:bg-white/[0.02] transition-colors">
-                <p className="text-sm text-textMuted">Dívidas do mês</p>
-                <p className="text-[22px] leading-8 font-bold text-debt">{fmt(monthDebts)}</p>
-                <PaymentTypeBreakdown values={stats.monthDebtsByType} tone="text-debt" />
-                {stats.monthRecurring > 0 && <p className="text-xs text-textMuted mt-1">Inclui recorrências: {fmt(stats.monthRecurring)}</p>}
-              </button>
-              <button type="button" onClick={() => { onFilterTransactions('expense'); onNavigate('transactions'); }}
-                className="p-5 md:px-6 text-left hover:bg-white/[0.02] transition-colors">
-                <p className="text-sm text-textMuted">Gasto em {monthName}</p>
-                <p className="text-[22px] leading-8 font-bold text-white">{fmt(stats.monthExpense)}</p>
-                <PaymentTypeBreakdown values={stats.monthExpenseByType} />
+              <button type="button" onClick={() => onNavigate('debts')} className="p-5 md:px-6 text-left flex flex-col items-stretch justify-start hover:bg-white/[0.02] transition-colors">
+                <p className="text-sm text-textMuted">Compromissos do mês</p>
+                <p className={`text-[22px] leading-8 font-bold ${monthDebts === 0 ? 'text-textMuted' : 'text-debt'}`}>{fmt(monthDebts)}</p>
+                <AmountLines className="mt-2" rows={[
+                  { label: 'Fatura do cartão que vence no mês', value: stats.monthCardExpense },
+                  { label: 'Parcelas de dívidas cadastradas', value: stats.monthDebtPayments },
+                  { label: 'Recorrências', value: stats.monthRecurring },
+                ]} />
+                {stats.monthCardExpense > 0 && <p className="text-xs text-textMuted mt-2">Fatura: {describeCardPeriod(stats.cardPeriod)}.</p>}
               </button>
             </div>
           </section>
@@ -587,88 +738,9 @@ export function DashboardPage({
             </button>
           </section>
 
-          {/* ── Fluxo e categorias ── */}
-          <div className="grid gap-3 lg:grid-cols-3">
-            <section aria-labelledby="flow-title" className="panel rounded-2xl p-5 md:p-6 lg:col-span-2">
-              <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
-                <h2 id="flow-title" className="text-base font-medium text-white">
-                  {chartPeriod === 'daily' ? `Entradas menos saídas, por dia de ${monthName}` : 'Entradas menos saídas, por mês'}
-                </h2>
-                <div role="group" aria-label="Período" className="flex p-0.5 rounded-md bg-white/[0.06]">
-                  {([['daily', 'Dias do mês'], ['all', 'Por mês']] as const).map(([value, label]) => (
-                    <button key={value} type="button" aria-pressed={chartPeriod === value} onClick={() => onChangeChartPeriod(value)}
-                      className={`h-7 px-3 text-xs rounded transition-colors ${chartPeriod === value ? 'bg-card text-white font-medium' : 'text-textMuted hover:text-white'}`}>
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="h-[272px]">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={flowData} margin={{ top: 4, right: 16, left: 0, bottom: 0 }}>
-                    <CartesianGrid vertical={false}/>
-                    <XAxis dataKey="name" axisLine={false} tickLine={false} interval={chartPeriod === 'daily' ? 5 : 0} tickMargin={6}/>
-                    <YAxis axisLine={false} tickLine={false} tickFormatter={axisMoney} width={60} ticks={flowTicks} domain={[flowTicks[0], flowTicks[flowTicks.length - 1]]} interval={0}/>
-                    <ReferenceLine y={0} stroke="var(--chart-axis)" strokeOpacity={0.6}/>
-                    <RechartsTooltip {...tooltipStyle} formatter={(v) => [signed(Number(v)), 'Entradas − saídas']}/>
-                    <Bar dataKey="balance" maxBarSize={chartPeriod === 'daily' ? 14 : 36} {...chartAnimation}>
-                      {flowData.map(d => <Cell key={d.name} fill={d.balance < 0 ? 'var(--color-red-500)' : 'var(--color-teal-500)'}/>)}
-                    </Bar>
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-              <p className="text-xs text-textMuted mt-2">Em verde, entrou mais do que saiu; em vermelho, saiu mais do que entrou. Transferências entre suas contas não contam.</p>
-            </section>
-
-            <section aria-labelledby="category-title" className="panel rounded-2xl p-5 md:p-6">
-              <h2 id="category-title" className="text-base font-medium text-white mb-4">Gastos por categoria em {monthName}</h2>
-              {categories.length === 0 ? (
-                <p className="text-sm text-textMuted py-3 px-3 rounded-md border border-dashed border-[var(--control)]">
-                  Nenhum gasto neste mês.
-                </p>
-              ) : (
-                <div className="flex flex-col sm:flex-row lg:flex-col gap-5 items-center sm:items-start lg:items-center">
-                  <div className="relative w-32 h-32 shrink-0">
-                    <style>{activeIndex < 0 ? '' :
-                      `.cat-slice:not(.cat-slice-${activeIndex}){opacity:.35}.cat-slice-${activeIndex}{transform:scale(1.08)}`}</style>
-                    <CategoryDonut data={categories} animation={chartAnimation}
-                      onHover={setHoveredCategory} onPick={setPickedCategory}/>
-                    <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none text-center">
-                      <span className="text-xs text-textMuted truncate max-w-[84px]">{activeCategory ? activeCategory.name : 'Total'}</span>
-                      <span className="text-sm font-bold text-white">{fmt(activeCategory ? activeCategory.amount : categoryTotal)}</span>
-                      {activeCategory && <span className="text-xs text-textMuted">{categoryShare(activeCategory.amount)}</span>}
-                    </div>
-                  </div>
-                  <table className="w-full text-[13px]">
-                    <caption className="sr-only">Gastos por categoria</caption>
-                    <tbody>
-                      {categories.map(c => (
-                        <tr key={c.name} onMouseEnter={() => setHoveredCategory(c.name)} onMouseLeave={() => setHoveredCategory(null)}
-                          className={`transition-opacity ${activeCategory && c.name !== activeCategory.name ? 'opacity-40' : ''}`}>
-                          <td className="py-1 pr-2 w-3">
-                            <span className="block w-2 h-2 rounded-full" style={categoryDot(c.name)}/>
-                          </td>
-                          <td className="py-1 pr-2 text-white truncate max-w-0 w-full">
-                            <button type="button" aria-pressed={pickedCategory === c.name} onClick={() => togglePicked(c.name)}
-                              onFocus={() => setHoveredCategory(c.name)} onBlur={() => setHoveredCategory(null)}
-                              className="w-full text-left truncate rounded-sm">
-                              {c.name}
-                            </button>
-                          </td>
-                          <td className="py-1 pr-2 text-right text-white whitespace-nowrap">{fmt(c.amount)}</td>
-                          <td className="py-1 text-right text-textMuted whitespace-nowrap">{categoryShare(c.amount)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </section>
-          </div>
-
           {/* ── Para onde o saldo vai (FIN-059) e o orçamento do mês (FIN-046). ── */}
           {(hasProjection || budgetProgress.length > 0) && (
-            <div className={`grid gap-3 items-start ${hasProjection && budgetProgress.length > 0 ? 'lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)]' : ''}`}>
+            <div className={`grid grid-cols-[minmax(0,1fr)] gap-3 items-start ${hasProjection && budgetProgress.length > 0 ? 'lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)]' : ''}`}>
               {hasProjection && (
                 <section aria-labelledby="projection-title" className="panel rounded-2xl p-5 md:p-6">
                   <div className="flex justify-between items-baseline gap-3 mb-4">
@@ -677,7 +749,7 @@ export function DashboardPage({
                   </div>
                   <div className="h-48">
                     <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={projection} margin={{ top: 4, right: 16, left: 0, bottom: 0 }}>
+                      <BarChart data={projection} margin={{ top: 10, right: 16, left: 0, bottom: 0 }}>
                         <CartesianGrid vertical={false}/>
                         <XAxis dataKey="name" axisLine={false} tickLine={false} tickMargin={6}/>
                         <YAxis axisLine={false} tickLine={false} tickFormatter={axisMoney} width={60} ticks={projectionTicks} domain={[projectionTicks[0], projectionTicks[projectionTicks.length - 1]]} interval={0}/>
@@ -690,7 +762,8 @@ export function DashboardPage({
                     </ResponsiveContainer>
                   </div>
                   <p className="text-xs text-textMuted mt-2">
-                    Saldo de hoje, mais o salário e as receitas extras de cada mês, menos a fatura, as parcelas do cartão e as dívidas.
+                    Saldo de hoje, mais o que ainda deve entrar (salário, receitas extras e devedores), menos o que falta pagar (fatura, parcelas, dívidas e recorrências).
+                    Não desconta compras novas nem os gastos do dia a dia: o saldo real tende a ser menor.
                   </p>
                 </section>
               )}
@@ -707,7 +780,7 @@ export function DashboardPage({
                     {[...budgetProgress].sort((a, b) => b.percentage - a.percentage).slice(0, 5).map(b => (
                       <li key={b.id}>
                         <div className="flex justify-between gap-3 text-sm mb-1.5">
-                          <span className="text-white truncate flex items-center gap-2"><span className="inline-block w-2 h-2 rounded-full shrink-0" style={categoryDot(b.category)} aria-hidden="true"/>{b.category}</span>
+                          <span className="text-white min-w-0 flex items-center gap-2"><span className="inline-block w-2 h-2 rounded-full shrink-0" style={categoryDot(b.category)} aria-hidden="true"/><span className="truncate">{b.category}</span></span>
                           <span className="whitespace-nowrap">
                             <span className={b.isOverLimit ? 'text-red-400 font-medium' : 'text-white'}>{fmt(b.spent)}</span>
                             <span className="text-textMuted"> de {fmt(b.limit)}</span>

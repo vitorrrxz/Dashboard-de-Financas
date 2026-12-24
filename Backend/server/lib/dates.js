@@ -69,6 +69,35 @@ export function shiftMonthKey(month, delta) {
   return `${newYear}-${String(absolute - newYear * 12 + 1).padStart(2, '0')}`;
 }
 
+/** Data de um dia dentro do mês (YYYY-MM), limitada ao último dia dele: 31 em fevereiro vira 28 ou 29. */
+export function dateInMonth(month, day) {
+  const [year, monthNumber] = month.split('-').map(Number);
+  return formatISODate(year, monthNumber, Math.min(day, daysInMonth(year, monthNumber)));
+}
+
+/** Dias de `a` até `b` (datas ISO). */
+export const daysBetween = (a, b) => (Date.parse(b) - Date.parse(a)) / 86_400_000;
+
+/** Período de compras da fatura que vence em `month` — espelho de `billPeriod` em src/utils/dates.ts. */
+export function billPeriod(month, closingDay, dueDay) {
+  const closingMonth = dueDay && dueDay <= closingDay ? shiftMonthKey(month, -1) : month;
+  return { start: addDaysISO(dateInMonth(shiftMonthKey(closingMonth, -1), closingDay), 1), end: dateInMonth(closingMonth, closingDay) };
+}
+
+/** Dia de fechamento do cartão; sem ele no cadastro, 7 dias antes do vencimento — espelho de `closingDayFor`. */
+export const closingDayFor = (dueDay, closingDay) => closingDay ?? (dueDay > 7 ? dueDay - 7 : dueDay + 24);
+
+/** Vencimento da fatura em que cai uma compra feita em `date` — espelho de `billDueDate` em src/utils/dates.ts. */
+export function billDueDate(date, dueDay, closingDay) {
+  const closing = closingDayFor(dueDay, closingDay);
+  for (let i = 0; i <= 2; i++) {
+    const due = shiftMonthKey(date.slice(0, 7), i);
+    const { start, end } = billPeriod(due, closing, dueDay);
+    if (date >= start && date <= end) return dateInMonth(due, dueDay);
+  }
+  return dateInMonth(shiftMonthKey(date.slice(0, 7), 1), dueDay);
+}
+
 /** Nome do mês com inicial maiúscula ("Setembro"), montado com componentes numéricos. */
 export function monthLabelPtBR(month) {
   const [year, monthNumber] = month.split('-').map(Number);

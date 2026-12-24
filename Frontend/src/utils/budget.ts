@@ -18,25 +18,26 @@ export interface BudgetProgress {
  * Calcula, para cada orçamento cadastrado, quanto já foi gasto na categoria
  * correspondente dentro do mês informado (`month` no formato `YYYY-MM`, mesma
  * convenção usada em `useFinancialStats.ts`). Só considera transações de despesa
- * (`amount < 0`) — receitas não consomem orçamento.
+ * (`amount < 0`) — receitas não consomem orçamento. O estorno no cartão (`isCard`) devolve o
+ * que a compra tinha usado, como no Dashboard.
  *
  * `monthlyLimit` é validado como > 0 no backend (ver `budgetSchema` em server.js), então
  * a divisão abaixo nunca opera sobre um limite zerado.
  */
-export function computeBudgetProgress(
-  transactions: Pick<Transaction, 'category' | 'amount' | 'date'>[],
+export function computeBudgetProgress<T extends Pick<Transaction, 'category' | 'amount' | 'date'>>(
+  transactions: T[],
   budgets: Pick<Budget, 'id' | 'category' | 'monthlyLimit'>[],
-  month: string
+  month: string,
+  isCard: (t: T) => boolean = () => false,
 ): BudgetProgress[] {
   const spentByCategory: Record<string, number> = {};
   for (const tx of transactions) {
-    if (tx.amount >= 0) continue;
-    if (!tx.date.startsWith(month)) continue;
-    spentByCategory[tx.category] = (spentByCategory[tx.category] ?? 0) + Math.abs(tx.amount);
+    if (!tx.date.startsWith(month) || (tx.amount >= 0 && !isCard(tx))) continue;
+    spentByCategory[tx.category] = (spentByCategory[tx.category] ?? 0) - tx.amount;
   }
 
   return budgets.map(b => {
-    const spent = spentByCategory[b.category] ?? 0;
+    const spent = Math.max(0, spentByCategory[b.category] ?? 0);
     const percentage = (spent / b.monthlyLimit) * 100;
     return {
       id: b.id,

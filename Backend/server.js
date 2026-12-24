@@ -34,6 +34,7 @@ import { router as recurringRouter } from './server/routes/recurring.js';
 import { router as notificationsRouter } from './server/routes/notifications.js';
 import { router as backupRouter } from './server/routes/backup.js';
 import { router as pluggyRouter } from './server/routes/pluggy.js';
+import { router as assistantRouter } from './server/routes/assistant.js';
 
 const app = express();
 // FIN-120 — na Vercel a requisição chega por um proxy: sem isto, `req.ip` é o do proxy e o limite de
@@ -96,6 +97,7 @@ app.use('/api/recurring-transactions', recurringRouter);
 app.use('/api/notifications', notificationsRouter);
 app.use('/api/account', backupRouter);
 app.use('/api/pluggy', pluggyRouter);
+app.use('/api/assistant', assistantRouter);
 
 // FIN-108 — o build do frontend, na mesma origem da API. Caminho sem extensão fora de /api recebe o
 // index.html (a SPA decide a tela); arquivo que não existe dá 404, e não a página no lugar de um script.
