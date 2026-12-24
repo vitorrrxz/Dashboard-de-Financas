@@ -4,10 +4,11 @@ import { requireAuth } from '../lib/auth.js';
 import { sendInternalError } from '../lib/http.js';
 import { toCents } from '../lib/money.js';
 import {
-  getPluggyClient, mapPluggyAccountType, pluggyReauthMessage, pluggyAmountToCents,
-  isCreditCardBillPayment, pluggyTransactionCategory, pluggyCurrency, pluggyBillDueDay, pluggyPendingBillCents,
+  getPluggyClient, mapPluggyAccountType, pluggyReauthMessage, pluggyCurrency, pluggyBillDueDay, pluggyClosingDay, pluggyPendingBillCents,
   pluggyInstitutionName,
 } from '../lib/pluggyHelpers.js';
+import { SYNC_VERSION } from '../lib/pluggyClassify.js';
+import { reconcileTransactions, syncAccountTransactions } from '../lib/pluggyTransactions.js';
 
 export const router = express.Router();
 
@@ -132,8 +133,14 @@ async function dropReplacedItems(userId, itemId, institutionName, accounts) {
       console.error(`Contas da conexão não encontradas na Pluggy (itemId=${item.pluggyId}):`, error);
     }
   }
-  const [, ...older] = twins; // `sameBank` vem da mais nova para a mais antiga
-  if (older.length) await prisma.pluggyItem.deleteMany({ where: { userId, id: { in: older.map(i => i.id) } } });
+  const [kept, ...older] = twins; // `sameBank` vem da mais nova para a mais antiga
+  if (!older.length) return;
+  // As contas são as mesmas: a nova continua de onde a antiga parou, sem buraco no período nem nova correção.
+  if (!kept.lastSyncAt) {
+    const { lastSyncAt, syncVersion } = older[0];
+    await prisma.pluggyItem.update({ where: { id: kept.id }, data: { lastSyncAt, syncVersion } });
+  }
+  await prisma.pluggyItem.deleteMany({ where: { userId, id: { in: older.map(i => i.id) } } });
 }
 
 // Sincroniza contas e transações de uma conexão (item) da Pluggy e devolve o status HTTP e o corpo da
@@ -161,7 +168,14 @@ async function syncPluggyItem(userId, itemId) {
   await prisma.pluggyItem.updateMany({ where: { userId, pluggyId: itemId }, data: { providerName: institutionName } });
   await dropReplacedItems(userId, itemId, institutionName, accountsRes.results);
 
-  let totalTxs = 0;
+  const { lastSyncAt = null, syncVersion = 0 } = await prisma.pluggyItem.findUnique({ where: { userId_pluggyId: { userId, pluggyId: itemId } } }) ?? {};
+  // Primeira sincronização com esta versão da classificação: relê e corrige o que já foi importado.
+  const backfill = syncVersion < SYNC_VERSION;
+  let created = 0;
+  let updated = 0;
+  const syncedAccounts = [];
+  const plainCategories = new Map();
+  const ruleCategories = new Map();
   // FIN-105: regras de categoria do usuário, lidas uma vez para a sincronização inteira.
   const categoryRules = await prisma.categoryRule.findMany({ where: { userId } });
 
@@ -197,146 +211,63 @@ async function syncPluggyItem(userId, itemId) {
       data: { currency: accountCurrency },
     });
 
-    // Busca transações do último mês, paginando até obter todas — a API da Pluggy pagina
-    // por padrão (20 itens/página, máx. 500), então sem este loop uma conta com mais
-    // transações que uma página perderia dados silenciosamente (ver FIN-038 em
-    // docs/BACKLOG_DETAIL.md).
-    const oneMonthAgo = new Date();
-    oneMonthAgo.setMonth(oneMonthAgo.getMonth() - 1);
-    const fromDate = oneMonthAgo.toISOString().split('T')[0];
-    // No cartão, busca um mês a mais: a fatura aberta inclui compras que só entram nela dias
-    // depois da data (ver `pluggyPendingBillCents`). Só o último mês é importado, como antes.
-    const fetchFrom = new Date(oneMonthAgo);
-    if (accountType === 'credit') fetchFrom.setMonth(fetchFrom.getMonth() - 1);
-
-    const allPluggyTxs = [];
-    let page = 1;
-    let totalPages = 1;
-    do {
-      const txsRes = await getPluggyClient().fetchTransactions(pluggyAcc.id, { from: fetchFrom.toISOString().split('T')[0], page, pageSize: 500 });
-      allPluggyTxs.push(...txsRes.results);
-      totalPages = txsRes.totalPages;
-      page++;
-    } while (page <= totalPages);
-
-    // FIN-092: em conta de cartão, descarta o pagamento da própria fatura — ver
-    // `isCreditCardBillPayment`. O filtro é feito aqui, antes de qualquer uso, para que
-    // a query de existentes, o refresh e a inserção enxerguem todos o mesmo conjunto.
-    const pluggyTxs = accountType === 'credit'
-      ? allPluggyTxs.filter(tx => !isCreditCardBillPayment(tx) && tx.date.toISOString().split('T')[0] >= fromDate)
-      : allPluggyTxs;
-
-    // Para cartões de crédito, busca as faturas via endpoint dedicado da Pluggy
-    // e atualiza `pendingBill` — não é possível inferir a fatura a partir de `balance`
-    // para contas do tipo CREDIT (ver FIN-001 em docs/BACKLOG_DETAIL.md).
+    // Faturas do cartão, pelo endpoint dedicado da Pluggy — não é possível inferir a fatura a partir de `balance`
+    // para contas do tipo CREDIT (ver FIN-001 em docs/BACKLOG_DETAIL.md). Antes das transações: é delas que sai o
+    // mês de vencimento da fatura de cada lançamento.
+    let bills = [];
     if (pluggyAcc.type === 'CREDIT') {
       try {
-        const billsRes = await getPluggyClient().fetchCreditCardBills(pluggyAcc.id);
-        const bills = billsRes?.results ?? [];
-        if (bills.length > 0) {
-          // A última fatura fechada (maior billClosingDate/dueDate) — não a de menor data, que
-          // representaria uma fatura antiga já superada.
-          const currentBill = [...bills].sort((a, b) => {
-            const dateA = new Date(a.billClosingDate ?? a.dueDate).getTime();
-            const dateB = new Date(b.billClosingDate ?? b.dueDate).getTime();
-            return dateB - dateA;
-          })[0];
+        bills = (await getPluggyClient().fetchCreditCardBills(pluggyAcc.id))?.results ?? [];
+      } catch (billError) {
+        console.error(`Erro ao buscar fatura do cartão (accountId=${pluggyAcc.id}):`, billError);
+      }
+    }
+
+    const synced = await syncAccountTransactions({
+      userId, account: localAccount, pluggyAccountId: pluggyAcc.id, accountType, currency: accountCurrency,
+      lastSyncAt, backfill, rules: categoryRules, bills,
+    });
+    created += synced.created;
+    updated += synced.updated;
+    syncedAccounts.push({ id: localAccount.id, type: accountType });
+    for (const [pluggyId, category] of synced.plainCategories) plainCategories.set(pluggyId, category);
+    for (const [pluggyId, category] of synced.ruleCategories) ruleCategories.set(pluggyId, category);
+
+    if (pluggyAcc.type === 'CREDIT') {
+      try {
+        // A última fatura fechada (maior billClosingDate/dueDate) — não a de menor data, que
+        // representaria uma fatura antiga já superada.
+        const [currentBill] = [...bills].sort((a, b) => {
+          const dateA = new Date(a.billClosingDate ?? a.dueDate).getTime();
+          const dateB = new Date(b.billClosingDate ?? b.dueDate).getTime();
+          return dateB - dateA;
+        });
+        if (currentBill) {
           // FIN-067: o dia de vencimento vem da própria fatura. Sem ele, o aviso de fatura a
           // vencer nunca dispararia para um cartão conectado via Pluggy — o cadastro manual de
           // `dueDay` era o único caminho, e a sincronização não o preenchia.
           const dueDay = pluggyBillDueDay(currentBill);
           await prisma.account.updateMany({
             where: { id: localAccount.id, userId },
-            data: { pendingBill: pluggyPendingBillCents(currentBill, allPluggyTxs), ...(dueDay ? { dueDay } : {}) },
+            data: { pendingBill: pluggyPendingBillCents(currentBill, synced.all), ...(dueDay ? { dueDay } : {}) },
           });
         }
+        // O dia de fechamento só é preenchido quando falta: o que o usuário digitou fica.
+        const closingDay = pluggyClosingDay(currentBill, pluggyAcc.creditData);
+        if (closingDay) await prisma.account.updateMany({ where: { id: localAccount.id, userId, closingDay: null }, data: { closingDay } });
       } catch (billError) {
-        console.error(`Erro ao buscar fatura do cartão (accountId=${pluggyAcc.id}):`, billError);
+        console.error(`Erro ao gravar a fatura do cartão (accountId=${pluggyAcc.id}):`, billError);
       }
     }
-
-    // FIN-037: busca de uma vez os `pluggyId` já existentes desta sincronização (1
-    // consulta), em vez de um `findFirst` por transação (N consultas).
-    const existingTxs = await prisma.transaction.findMany({
-      where: { userId, pluggyId: { in: pluggyTxs.map(t => t.id) } },
-      select: { pluggyId: true, name: true, date: true, amount: true, paymentType: true },
-    });
-    const existingByPluggyId = new Map(existingTxs.map(t => [t.pluggyId, t]));
-
-    const newPluggyTxs = pluggyTxs.filter(tx => !existingByPluggyId.has(tx.id));
-    totalTxs += newPluggyTxs.length;
-
-    // Transações já existentes: a Pluggy pode reportar valor/descrição/data diferentes
-    // numa sincronização posterior (ex.: transação que estava pendente e "assentou" com
-    // valor final diferente do provisório) — sem isto o app ficaria com dados
-    // desatualizados indefinidamente após a primeira sincronização. Só grava (1 UPDATE)
-    // quando algo realmente mudou, então o custo extra é próximo de zero na maioria das
-    // sincronizações (poucas transações do último mês mudam de um sync para o outro).
-    for (const tx of pluggyTxs) {
-      const existing = existingByPluggyId.get(tx.id);
-      if (!existing) continue;
-      const freshDate = tx.date.toISOString().split('T')[0];
-      const freshAmount = pluggyAmountToCents(tx, accountType);
-      const freshPaymentType = accountType === 'credit' ? 'credit' : 'debit';
-      if (
-        existing.name !== tx.description || existing.date !== freshDate ||
-        existing.amount !== freshAmount || existing.paymentType !== freshPaymentType
-      ) {
-        await prisma.transaction.updateMany({
-          where: { userId, pluggyId: tx.id },
-          data: { name: tx.description, date: freshDate, amount: freshAmount, paymentType: freshPaymentType },
-        });
-      }
-    }
-
-    if (newPluggyTxs.length > 0) {
-      const data = newPluggyTxs.map(tx => ({
-        userId,
-        accountId: localAccount.id,
-        pluggyId: tx.id,
-        name: tx.description,
-        category: pluggyTransactionCategory(tx, categoryRules),
-        date: tx.date.toISOString().split('T')[0],
-        amount: pluggyAmountToCents(tx, accountType),
-        currency: accountCurrency, // FIN-074
-        // Deixa explícito na transação que ela veio de um cartão — é o que o app já
-        // exibe na lista, e serve de marca de que o sinal foi normalizado (FIN-092).
-        paymentType: accountType === 'credit' ? 'credit' : 'debit',
-      }));
-      try {
-        await prisma.transaction.createMany({ data });
-      } catch (err) {
-        // Corrida rara: outra sincronização inseriu a mesma transação entre o
-        // `findMany` acima e este `createMany` (que, ao contrário de `create`
-        // individual, falha inteiro — não por linha — ao violar a constraint única, e
-        // o SQLite não suporta `skipDuplicates` no Prisma). Cai para upsert linha a
-        // linha só neste caso raro, protegido pela constraint (ver FIN-021) — e também
-        // atualiza os dados no conflito, para ficar consistente com o loop de refresh acima.
-        if (err.code === 'P2002') {
-          for (const t of data) {
-            await prisma.transaction.upsert({
-              where: { userId_pluggyId: { userId, pluggyId: t.pluggyId } },
-              create: t,
-              update: { name: t.name, date: t.date, amount: t.amount, paymentType: t.paymentType, currency: t.currency },
-            });
-          }
-        } else {
-          throw err;
-        }
-      }
-    }
-
-    // Nota: reconciliação de transações removidas/substituídas do lado da Pluggy (ex.:
-    // uma transação pendente que desaparece e é substituída por outra com ID diferente)
-    // fica fora do escopo desta correção — exigiria comparar todo o histórico já
-    // importado contra a janela de datas retornada pela Pluggy para decidir com segurança
-    // o que apagar, e um erro nessa lógica apagaria transações reais do usuário. Preferível
-    // tratar como item de backlog dedicado a ser desenhado com mais cuidado.
   }
 
-  // FIN-107: a hora da última sincronização, mostrada na tela e usada pela automática.
-  await prisma.pluggyItem.updateMany({ where: { userId, pluggyId: itemId }, data: { lastSyncAt: new Date() } });
-  return { status: 200, body: { success: true, message: `Sincronizacao concluida! ${totalTxs} novas transacoes importadas.` } };
+  updated += await reconcileTransactions({ userId, accounts: syncedAccounts, since: backfill ? null : lastSyncAt, plainCategories, ruleCategories });
+
+  // FIN-107: a hora da última sincronização, mostrada na tela e usada pela automática e pela janela da próxima.
+  // Só aqui, no fim: se algo falhar antes, a próxima ainda trata como novas as transações desta.
+  await prisma.pluggyItem.updateMany({ where: { userId, pluggyId: itemId }, data: { lastSyncAt: new Date(), syncVersion: SYNC_VERSION } });
+  const corrected = updated ? ` ${updated} atualizadas.` : '';
+  return { status: 200, body: { success: true, message: `Sincronizacao concluida! ${created} novas transacoes importadas.${corrected}` } };
 }
 
 // POST /api/pluggy/sync/:itemId — Sincroniza contas e transações do banco conectado
@@ -369,8 +300,8 @@ router.post('/auto-sync', requireAuth, async (req, res) => {
     const { synced, failure } = await runExclusive(userId, async () => {
       await adoptLegacyPluggyItems(userId);
       // Lido já dentro da fila: a aba que esperou a outra terminar vê a conexão recém-sincronizada.
-      const stale = (await prisma.pluggyItem.findMany({ where: { userId } })).filter(item =>
-        item.status !== 'LOGIN_ERROR' && (!item.lastSyncAt || Date.now() - item.lastSyncAt.getTime() >= AUTO_SYNC_AFTER_MS));
+      const stale = (await prisma.pluggyItem.findMany({ where: { userId } })).filter(item => item.status !== 'LOGIN_ERROR'
+        && (!item.lastSyncAt || item.syncVersion < SYNC_VERSION || Date.now() - item.lastSyncAt.getTime() >= AUTO_SYNC_AFTER_MS));
       let count = 0;
       let firstFailure = null;
       for (const item of stale) {

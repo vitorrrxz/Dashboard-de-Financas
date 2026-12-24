@@ -2,8 +2,9 @@
 // saem, as de receita (Devedores) entram. Valores em reais.
 import { advanceOccurrence, daysBetween, shiftMonth } from './dates';
 import { remainingDebtSchedule } from './debts';
+import { cardsOf, isCardTransaction } from './cardBills';
 import { OWN_TRANSFER_CATEGORIES } from './categories';
-import { groupInstallmentPurchases, isInstallmentTransaction } from './installments';
+import { groupInstallmentPurchases, isInstallmentTransaction, nameStart } from './installments';
 import type { Account, Debt, RecurringTransaction, Transaction } from '../types';
 
 /** Uma ocorrência de recorrência: a data em que cai e o valor (positivo, entrada ou saída). */
@@ -82,11 +83,9 @@ export interface DebtorCharge {
 // Compras do cartão de até 3 meses atrás: a cobrança de quem usou o cartão é recente.
 const CHARGE_MONTHS_BACK = 3;
 
-/** Chave de uma compra entre as parcelas: cartão, começo do nome (só letras e números) e valor em centavos. */
-function chargeKey(accountId: string | undefined, name: string, amount: number): string {
-  const start = name.normalize('NFD').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 6);
-  return [accountId ?? '', start, Math.round(Math.abs(amount) * 100)].join('|');
-}
+/** Chave de uma compra entre as parcelas: cartão, começo do nome e valor em centavos. */
+const chargeKey = (accountId: string | undefined, name: string, amount: number) =>
+  [accountId ?? '', nameStart(name), Math.round(Math.abs(amount) * 100)].join('|');
 
 /**
  * Cobranças do cartão que dá para vincular a um devedor (alguém usou o seu cartão), cada compra uma
@@ -100,7 +99,7 @@ function chargeKey(accountId: string | undefined, name: string, amount: number):
 export function debtorCharges(transactions: Transaction[], accounts: Account[], today: string): DebtorCharge[] {
   const since = `${shiftMonth(today.slice(0, 7), -CHARGE_MONTHS_BACK)}-01`;
   const thisMonth = `${today.slice(0, 7)}-01`;
-  const cards = new Set(accounts.filter(a => a.type === 'credit').map(a => a.id));
+  const cards = cardsOf(accounts);
 
   const purchases = groupInstallmentPurchases(transactions, today);
   const inPurchase = new Set(purchases.flatMap(p => p.installments.map(i => chargeKey(p.accountId, p.name, i.amount))));
@@ -119,7 +118,7 @@ export function debtorCharges(transactions: Transaction[], accounts: Account[], 
   const series = new Map<string, Transaction[]>();
   for (const t of transactions) {
     if (t.amount >= 0 || t.date < since || isInstallmentTransaction(t) || OWN_TRANSFER_CATEGORIES.includes(t.category)) continue;
-    if (t.paymentType !== 'credit' && !(t.accountId && cards.has(t.accountId))) continue;
+    if (!isCardTransaction(t, cards)) continue;
     const key = chargeKey(t.accountId, t.name, t.amount);
     if (!inPurchase.has(key)) series.set(key, [...(series.get(key) ?? []), t]);
   }

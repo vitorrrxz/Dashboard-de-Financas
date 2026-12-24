@@ -36,10 +36,11 @@ Checklist completo do que um dashboard de finanças pessoais deve oferecer. Iten
    - ✅ Todas as rotas de dados protegidas por middleware de autenticação, isolando os dados por usuário.
 
 2. **Dashboard / Visão Geral**
-   - ✅ Cards de resumo: Saldo Real, Fatura Pendente, Dívidas Ativas, Receitas, Despesas e Gastos do mês corrente.
+   - ✅ Quanto entrou, saiu e sobrou no mês até hoje, comparado aos mesmos dias do mês anterior e separado por forma de pagamento (PIX, débito, crédito à vista, parcelas e PIX no crédito).
+   - ✅ O previsto do mês à parte (salário, faturas no mês em que vencem, dívidas e recorrências), sem misturar com o que já aconteceu.
    - ✅ Filtro global por conta/cartão específico ou consolidado.
-   - ✅ Gráfico de fluxo financeiro com alternância entre "últimos 30 dias" (evolução diária) e "histórico" (saldo por mês).
-   - ✅ Gráfico de despesas por categoria (barras horizontais, cores por categoria).
+   - ✅ Gráfico de entradas e saídas, por dia do mês ou dos últimos 7 meses.
+   - ✅ Despesas por categoria, com a variação em relação ao mês anterior.
    - ✅ Alerta visual de dívidas vencidas e não quitadas.
    - ✅ Estado vazio (onboarding) guiando o usuário a cadastrar conta/importar extrato.
 
@@ -63,44 +64,49 @@ Checklist completo do que um dashboard de finanças pessoais deve oferecer. Iten
 
 6. **Open Finance (Pluggy)**
    - ✅ Conexão de contas bancárias reais via widget da Pluggy.
-   - ✅ Sincronização de saldo de contas e importação idempotente de transações (últimos 30 dias).
+   - ✅ Sincronização de saldo de contas e importação idempotente de transações (desde o mês anterior ao da última sincronização), separando débito, PIX, crédito à vista, crédito parcelado e PIX no crédito.
+
+7. **Assistente (IA)**
+   - ✅ Perguntas sobre os gastos respondidas pelo Claude, da Anthropic, com os números calculados no servidor — os mesmos das telas.
+   - ✅ Comparação entre meses, assinaturas, faturas e parcelas a vencer, simulação de economia e sugestão de orçamento, que só é gravada depois da confirmação na tela.
+   - ✅ Opcional: precisa de `ANTHROPIC_API_KEY` no servidor (uso pago) e do aceite da pessoa, que vê antes o que é enviado. O nome e o saldo das contas não são enviados, e documentos, telefones e números de conta são mascarados antes.
 
 ### Roadmap sugerido ⬜
 
 Funcionalidades comuns em dashboards financeiros maduros que ainda não existem neste projeto — boas candidatas para próximas iterações:
 
-7. **Planejamento financeiro**
+8. **Planejamento financeiro**
    - ⬜ Orçamento (budget) mensal por categoria, com barra de progresso e alerta ao estourar o limite.
    - ⬜ Metas financeiras (ex.: "Juntar R$10.000 até dezembro") com acompanhamento de progresso.
    - ⬜ Transações recorrentes (assinaturas, salário, aluguel) com lançamento automático e lembrete de vencimento.
    - ⬜ Projeção de saldo futuro com base em recorrências e dívidas em aberto.
 
-8. **Relatórios e exportação**
+9. **Relatórios e exportação**
    - ⬜ Exportação de relatórios em PDF/Excel/CSV.
    - ⬜ Comparativo mês a mês / ano a ano de receitas e despesas.
    - ⬜ Relatório de patrimônio líquido (net worth) somando contas, investimentos e dívidas.
 
-9. **Notificações e alertas**
+10. **Notificações e alertas**
    - ⬜ Notificações por e-mail/push para vencimento de faturas e dívidas.
    - ⬜ Central de notificações (o sino no header hoje é apenas visual).
    - ⬜ Alertas de gastos incomuns ou acima da média por categoria.
 
-10. **Personalização e organização**
+11. **Personalização e organização**
     - ⬜ Categorias e subcategorias customizáveis pelo usuário (hoje são fixas no código).
     - ⬜ Tags e anotações em transações.
     - ⬜ Edição inline de transações importadas (hoje só é possível excluir tudo em lote).
     - ⬜ Tema claro (o app hoje é fixo em modo escuro).
 
-11. **Investimentos e multi-moeda**
+12. **Investimentos e multi-moeda**
     - ⬜ Acompanhamento de carteira de investimentos (renda fixa, ações, cripto).
     - ⬜ Suporte a múltiplas moedas e conversão automática.
 
-12. **Colaboração e acesso**
+13. **Colaboração e acesso**
     - ⬜ Compartilhamento de conta/orçamento entre membros da família.
     - ✅ Autenticação em duas etapas (2FA), obrigatória (FIN-123).
     - ⬜ Backup/restore e exportação completa dos dados do usuário.
 
-13. **Experiência mobile**
+14. **Experiência mobile**
     - ⬜ Layout responsivo dedicado a mobile (o sidebar atual é ocultado em telas pequenas, sem navegação alternativa).
     - ⬜ PWA instalável.
 
@@ -129,6 +135,9 @@ BETTER_AUTH_SECRET="gere_com_crypto_randomBytes_48"
 # Credenciais da Pluggy (Open Finance) — necessárias apenas para conectar bancos reais
 PLUGGY_CLIENT_ID=""
 PLUGGY_CLIENT_SECRET=""
+
+# Chave da Anthropic — opcional, só para a página Assistente (uso pago, por token)
+# ANTHROPIC_API_KEY=""
 ```
 
 ### Passo 3: Geração do Prisma Client e Banco de Dados
@@ -186,7 +195,7 @@ Para abrir o FinFlow de qualquer lugar, só com e-mail e senha. A Vercel não te
    `sqlite3 dev.db 'PRAGMA journal_mode=WAL;'` e `turso db import dev.db --name finflow`
    (ou `turso db create finflow` para começar vazio). Anote a URL (`turso db show finflow --url`) e gere um token (`turso db tokens create finflow`).
 2. **Projeto na Vercel** — `npx vercel link` e cadastre as variáveis de produção (`npx vercel env add NOME production`):
-   `DATABASE_URL` (a URL `libsql://` do Turso), `TURSO_AUTH_TOKEN`, `BETTER_AUTH_SECRET`, `PLUGGY_CLIENT_ID`, `PLUGGY_CLIENT_SECRET`, `FRONTEND_URL` e `BETTER_AUTH_URL` (as duas últimas com o endereço do site na Vercel). Não defina `VITE_API_URL`: o build já aponta o frontend para a própria origem.
+   `DATABASE_URL` (a URL `libsql://` do Turso), `TURSO_AUTH_TOKEN`, `BETTER_AUTH_SECRET`, `PLUGGY_CLIENT_ID`, `PLUGGY_CLIENT_SECRET`, `FRONTEND_URL` e `BETTER_AUTH_URL` (as duas últimas com o endereço do site na Vercel). Para usar o assistente, também `ANTHROPIC_API_KEY`. Não defina `VITE_API_URL`: o build já aponta o frontend para a própria origem.
 3. **Publicar** — `npx vercel deploy --prod`. O build aplica as migrations pendentes no Turso (`Backend/scripts/migrate-turso.mjs`, o `prisma migrate deploy` de lá) e gera o frontend; a API roda como função serverless (`api/index.js`).
 
 * **Segurança:** o site fica aberto na internet e o que protege os dados é o login do app — use uma senha forte; a verificação em duas etapas é obrigatória (FIN-123). A senha do banco nunca passa pelo app (fica com a Pluggy), mas as transações e contas sincronizadas ficam no Turso.

@@ -180,7 +180,7 @@ app.post('/api/pluggy/sync/:itemId', async (req, res) => {
       const fromDate = oneMonthAgo.toISOString().split('T')[0];
 
       console.log(`Buscando transações da conta ${pluggyAcc.name} desde ${fromDate}...`);
-      const txsRes = await pluggyClient.fetchTransactions(pluggyAcc.id, { from: fromDate });
+      const txs = await pluggyClient.fetchAllTransactions(pluggyAcc.id, { dateFrom: fromDate });
 
       // 3. Salva ou atualiza as transações utilizando ON CONFLICT (evita duplicações)
       const insertTxStmt = db.prepare(`
@@ -194,7 +194,7 @@ app.post('/api/pluggy/sync/:itemId', async (req, res) => {
           amount = EXCLUDED.amount
       `);
 
-      for (const tx of txsRes.results) {
+      for (const tx of txs) {
         insertTxStmt.run(
           crypto.randomUUID(),
           MOCK_USER_ID,

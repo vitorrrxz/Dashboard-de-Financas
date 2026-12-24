@@ -1,7 +1,7 @@
 // FIN-094 — compras parceladas no cartão e visão mensal de vencimentos.
 import { describe, it, expect } from 'vitest';
 import {
-  dueItemsInMonth, dueMonths, groupInstallmentPurchases, isInstallmentTransaction,
+  dueItemsInMonth, dueMonths, groupInstallmentPurchases, installmentOf, isInstallmentTransaction,
   parseInstallment, summarizeDueItems,
 } from './installments';
 import type { Debt, Transaction } from '../types';
@@ -202,6 +202,70 @@ describe('groupInstallmentPurchases', () => {
   });
 });
 
+describe('parcela informada pelo banco (sem "n/N" na descrição)', () => {
+  const parcel = (installmentNumber: number, date: string, overrides: Partial<Transaction> = {}) =>
+    tx({ name: 'Loja', installmentNumber, totalInstallments: 4, date, amount: -25, ...overrides });
+
+  it('é parcelada, na compra e no PIX no crédito; o que o banco informa vale sobre o sufixo', () => {
+    expect(isInstallmentTransaction(parcel(1, '2026-09-10'))).toBe(true);
+    expect(isInstallmentTransaction(parcel(1, '2026-09-10', { paymentType: 'pix_credit' }))).toBe(true);
+    expect(isInstallmentTransaction(tx({ paymentType: 'pix_credit' }))).toBe(false); // PIX no crédito à vista
+    expect(installmentOf(parcel(2, '2026-10-10', { name: 'Loja 1/3' }))).toEqual({ baseName: 'Loja', number: 2, total: 4 });
+  });
+
+  it('campos nulos ou de compra à vista caem no sufixo do nome', () => {
+    expect(installmentOf(tx({ name: 'Loja 3/10', installmentNumber: null, totalInstallments: null }))).toMatchObject({ number: 3, total: 10 });
+    expect(installmentOf(tx({ name: 'Loja', installmentNumber: 1, totalInstallments: 1 }))).toBeNull();
+  });
+
+  it('PIX no crédito parcelado vira uma compra, marcada como PIX', () => {
+    const rows = [1, 2, 3, 4].map(n => parcel(n, `2026-${String(8 + n).padStart(2, '0')}-10`, { name: 'Ana', paymentType: 'pix_credit' }));
+    const [purchase, ...others] = groupInstallmentPurchases(rows, TODAY);
+    expect(others).toEqual([]);
+    expect(purchase).toMatchObject({ name: 'Ana', isPix: true, totalAmount: 100 });
+    expect(groupInstallmentPurchases([parcel(1, '2026-09-10')], TODAY)[0].isPix).toBe(false);
+  });
+
+  it('compra feita com a fatura fechada (2ª parcela dois meses depois) é uma compra só, sem parcelas repetidas', () => {
+    const purchases = groupInstallmentPurchases(
+      [parcel(1, '2026-09-29'), parcel(2, '2026-11-21'), parcel(3, '2026-12-21'), parcel(4, '2027-01-22')], TODAY);
+    expect(purchases).toHaveLength(1);
+    expect(purchases[0].installments.every(i => !i.estimated)).toBe(true);
+    expect(purchases[0].totalAmount).toBe(100);
+  });
+
+  it('nome cortado nas parcelas seguintes: uma compra só, sem deduzir as que já vieram', () => {
+    const cut = { name: 'MERCADOLIVRE*MERC' };
+    const rows = [parcel(1, '2026-09-10', { name: 'MERCADOLIVRE*MERCADOLIVRE', amount: -25.03 }),
+      parcel(2, '2026-10-10', cut), parcel(3, '2026-11-10', cut), parcel(4, '2026-12-10', cut)];
+    const purchases = groupInstallmentPurchases(rows, TODAY);
+    expect(purchases).toHaveLength(1);
+    expect(purchases[0].installments.some(i => i.estimated)).toBe(false);
+    expect(purchases[0].totalAmount).toBe(100.03);
+  });
+
+  it('duas compras no mesmo mês com nome cortado: cada parcela fica com a compra do seu valor', () => {
+    const rows = [40, 25].flatMap(value => [parcel(1, '2026-09-10', { name: 'MERCADOLIVRE*MERCADOLIVRE', amount: -value }),
+      ...[2, 3, 4].map(n => parcel(n, `2026-${8 + n}-10`, { name: 'MERCADOLIVRE*MERC', amount: -value }))]);
+    expect(groupInstallmentPurchases(rows, TODAY).map(p => p.totalAmount).sort((a, b) => a - b)).toEqual([100, 160]);
+  });
+
+  it('a parcela deduzida segue o mês da fatura que o banco informou para a mais recente', () => {
+    const billMonths = (over: Partial<Transaction>) =>
+      groupInstallmentPurchases([parcel(2, '2026-09-10', over)], TODAY)[0].installments.map(i => i.billMonth);
+    expect(billMonths({ billMonth: '2026-12' })).toEqual(['2026-11', '2026-12', '2027-01', '2027-02']);
+    expect(billMonths({ billMonth: null })).toEqual([undefined, undefined, undefined, undefined]);
+  });
+
+  it('números que se completam fora da ordem das datas são de compras diferentes', () => {
+    expect(groupInstallmentPurchases([parcel(2, '2026-10-10'), parcel(1, '2026-10-12')], TODAY)).toHaveLength(2);
+  });
+
+  it('compras de valores diferentes em meses seguidos continuam separadas', () => {
+    expect(groupInstallmentPurchases([parcel(1, '2026-09-10'), parcel(2, '2026-11-10', { amount: -80 })], TODAY)).toHaveLength(2);
+  });
+});
+
 describe('dueItemsInMonth', () => {
   const compras = groupInstallmentPurchases([
     tx({ name: 'Loja 1/2', date: '2026-09-20', amount: -50 }),
@@ -214,6 +278,13 @@ describe('dueItemsInMonth', () => {
       ['debt', '2026-09-15', 250],
       ['card', '2026-09-20', 50],
     ]);
+  });
+
+  it('com o vencimento da fatura, a parcela aparece no mês em que vence e guarda a data do lançamento', () => {
+    const dueDateOf = (_: unknown, i: { date: string }) => (i.date === '2026-09-20' ? '2026-10-05' : '2026-11-05');
+    expect(dueItemsInMonth(compras, [], '2026-09', dueDateOf)).toEqual([]);
+    expect(dueItemsInMonth(compras, [], '2026-10', dueDateOf).map(i => [i.number, i.date, i.chargedOn])).toEqual([[1, '2026-10-05', '2026-09-20']]);
+    expect(dueMonths(compras, [], '2026-09', dueDateOf)).toEqual(['2026-11', '2026-10', '2026-09']);
   });
 
   it('devolve lista vazia para um mês sem parcelas', () => {

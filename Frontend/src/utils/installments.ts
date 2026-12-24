@@ -5,10 +5,9 @@
 // essas parcelas, reagrupa-as na compra de origem e monta o cronograma mês a mês, junto com
 // as parcelas das dívidas cadastradas à mão.
 //
-// O reconhecimento é pelo nome, e não pelo `creditCardMetadata` da Pluggy, porque o sufixo
-// "n/N" é o padrão dos extratos de cartão brasileiros e aparece igual nas duas origens de
-// dados do app: a sincronização via Pluggy e a importação manual de OFX/CSV, que não tem
-// metadado nenhum. Todos os valores estão em REAIS.
+// A parcela vem dos campos `installmentNumber`/`totalInstallments`, que a sincronização da Pluggy
+// preenche com o que o banco informa — vários bancos não põem "n/N" na descrição. Sem eles (importação
+// manual de OFX/CSV), vale o sufixo do nome. Todos os valores estão em REAIS.
 
 import type { Debt, Transaction } from '../types';
 import { dateInMonth, monthsDescending, shiftMonth } from './dates';
@@ -47,16 +46,21 @@ export function parseInstallment(name: string): InstallmentInfo | null {
   return { baseName: match[1].replace(TRAILING_SEPARATORS, '').trim(), number, total };
 }
 
-/** Sufixo de parcela de uma COMPRA NO CARTÃO; `null` para qualquer outra transação. */
-function cardInstallmentInfo(t: Pick<Transaction, 'name' | 'amount' | 'paymentType'>): InstallmentInfo | null {
-  if (t.paymentType !== 'credit' || t.amount >= 0) return null;
-  return parseInstallment(t.name);
+type InstallmentFields = Pick<Transaction, 'name' | 'amount' | 'paymentType' | 'installmentNumber' | 'totalInstallments'>;
+
+/** Parcela de uma COMPRA NO CARTÃO (ou PIX no crédito); `null` para qualquer outra transação e para compra à vista. */
+export function installmentOf(t: InstallmentFields): InstallmentInfo | null {
+  if ((t.paymentType !== 'credit' && t.paymentType !== 'pix_credit') || t.amount >= 0) return null;
+  const fromName = parseInstallment(t.name);
+  const { installmentNumber: number, totalInstallments: total } = t;
+  if (number && total && total >= 2 && number <= total) return { baseName: fromName?.baseName ?? t.name.trim(), number, total };
+  return fromName;
 }
 
 /**
  * Se a transação é um lançamento parcelado — e, portanto, pertence à aba Dívidas, não à de
  * Transações:
- * - parcela de compra no cartão (`paymentType: 'credit'` com sufixo "n/N");
+ * - parcela de compra no cartão ou de PIX no crédito (ver `installmentOf`);
  * - lançamento importado como PIX parcelado, que a importação já converte em dívida (ver
  *   `handleImport` em App.tsx).
  *
@@ -65,9 +69,9 @@ function cardInstallmentInfo(t: Pick<Transaction, 'name' | 'amount' | 'paymentTy
  * Numa conta corrente o sufixo sozinho não basta: ali "n/N" no fim do nome pode ser
  * qualquer coisa.
  */
-export function isInstallmentTransaction(t: Pick<Transaction, 'name' | 'amount' | 'paymentType'>): boolean {
+export function isInstallmentTransaction(t: InstallmentFields): boolean {
   if (t.amount < 0 && t.paymentType === 'pix_installment') return true;
-  return cardInstallmentInfo(t) !== null;
+  return installmentOf(t) !== null;
 }
 
 /** Uma parcela de uma compra parcelada no cartão. */
@@ -83,6 +87,8 @@ export interface CardInstallment {
    * mais recente; valor = o da parcela mais recente.
    */
   estimated: boolean;
+  /** Mês em que vence a fatura desta parcela, se o banco informa; na deduzida, contado a partir da mais recente. */
+  billMonth?: string;
 }
 
 export interface InstallmentPurchase {
@@ -91,6 +97,8 @@ export interface InstallmentPurchase {
   name: string;
   category: string;
   accountId?: string;
+  /** PIX no crédito parcelado, e não uma compra. */
+  isPix: boolean;
   totalInstallments: number;
   /** Valor de referência da parcela: o da parcela mais recente. */
   installmentAmount: number;
@@ -158,12 +166,17 @@ function buildPurchase(key: string, rows: ParsedRow[], today: string): Installme
   const referenceDay = Number(latest.transaction.date.slice(8, 10));
   const referenceAmount = Math.abs(latest.transaction.amount);
 
+  const { billMonth } = latest.transaction;
+
   const installments: CardInstallment[] = [];
   for (let number = 1; number <= latest.info.total; number++) {
     const row = byNumber.get(number);
     installments.push(row
-      ? { number, date: row.transaction.date, amount: Math.abs(row.transaction.amount), estimated: false }
-      : { number, date: dateInMonth(shiftMonth(startMonth, number - 1), referenceDay), amount: referenceAmount, estimated: true });
+      ? { number, date: row.transaction.date, amount: Math.abs(row.transaction.amount), estimated: false, billMonth: row.transaction.billMonth ?? undefined }
+      : {
+        number, date: dateInMonth(shiftMonth(startMonth, number - 1), referenceDay), amount: referenceAmount, estimated: true,
+        billMonth: billMonth ? shiftMonth(billMonth, number - latest.info.number) : undefined,
+      });
   }
 
   const charged = installments.filter(i => i.date <= today);
@@ -175,6 +188,7 @@ function buildPurchase(key: string, rows: ParsedRow[], today: string): Installme
     name: latest.info.baseName || 'Compra parcelada',
     category: latest.transaction.category,
     accountId: latest.transaction.accountId,
+    isPix: rows.some(row => row.transaction.paymentType === 'pix_credit'),
     totalInstallments: latest.info.total,
     installmentAmount: referenceAmount,
     totalAmount,
@@ -187,6 +201,29 @@ function buildPurchase(key: string, rows: ParsedRow[], today: string): Installme
 }
 
 /**
+ * Começo do nome de uma compra, só letras e números. O banco às vezes manda a 1ª parcela com um nome e as
+ * outras com ele cortado ("MERCADOLIVRE*MERCADOLIVRE" e depois "MERCADOLIVRE*MERC"): o começo é o que se repete.
+ */
+export const nameStart = (name: string) => name.normalize('NFD').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 6);
+
+/** O mesmo valor de parcela, com 2% de folga: a 1ª costuma carregar o arredondamento da divisão. */
+export const sameInstallmentAmount = (a: number, b: number) => Math.abs(Math.abs(a) - Math.abs(b)) <= Math.abs(b) * 0.02;
+
+/**
+ * Se dois grupos de parcelas são partes da mesma compra: mesmo cartão, total de parcelas, valor e começo de nome,
+ * início com até um mês de diferença, e os números de um completando os do outro na ordem das datas. A mesma
+ * compra feita em dois meses seguidos repete números, então continua separada.
+ */
+function isSamePurchase(a: ParsedRow[], b: ParsedRow[]): boolean {
+  const [{ transaction: x, info: xInfo }, { transaction: y, info: yInfo }] = [a[0], b[0]];
+  return (x.accountId ?? '') === (y.accountId ?? '') && xInfo.total === yInfo.total
+    && nameStart(xInfo.baseName) === nameStart(yInfo.baseName) && sameInstallmentAmount(x.amount, y.amount)
+    && [-1, 0, 1].some(months => shiftMonth(purchaseStartMonth(a[0]), months) === purchaseStartMonth(b[0]))
+    && a.every(p => b.every(q => p.info.number !== q.info.number
+      && (p.info.number < q.info.number) === (p.transaction.date < q.transaction.date)));
+}
+
+/**
  * Reagrupa as parcelas de cartão nas compras de origem.
  *
  * A chave de agrupamento é conta + nome-base + total de parcelas + mês da primeira parcela.
@@ -195,13 +232,17 @@ function buildPurchase(key: string, rows: ParsedRow[], today: string): Installme
  * NÃO entra na chave, porque a primeira parcela costuma carregar o arredondamento da divisão
  * (R$ 147,93 contra R$ 147,89 nas demais, no extrato real que motivou FIN-094).
  *
+ * Duas coisas separam parcelas da mesma compra, que depois são reunidas por `isSamePurchase` — senão ela apareceria
+ * duas vezes, cada uma com parcelas estimadas no lugar das que estão na outra: o nome cortado em algumas delas, e
+ * a compra feita com a fatura já fechada (a 1ª parcela tem a data da compra e a 2ª cai dois meses depois).
+ *
  * `today` define o que já foi lançado: uma parcela com data até hoje já está em alguma
  * fatura. Compras em andamento vêm primeiro, pela próxima parcela; as concluídas, por último.
  */
 export function groupInstallmentPurchases(transactions: Transaction[], today: string): InstallmentPurchase[] {
   const groups = new Map<string, ParsedRow[]>();
   for (const transaction of transactions) {
-    const info = cardInstallmentInfo(transaction);
+    const info = installmentOf(transaction);
     if (!info) continue;
     const row: ParsedRow = { transaction, info };
     const key = [
@@ -215,11 +256,15 @@ export function groupInstallmentPurchases(transactions: Transaction[], today: st
     groups.set(key, list);
   }
 
-  const purchases: InstallmentPurchase[] = [];
-  for (const [key, rows] of groups) {
-    const split = splitIdenticalPurchases(rows);
-    split.forEach((subRows, i) => purchases.push(buildPurchase(split.length > 1 ? `${key}#${i}` : key, subRows, today)));
+  const parts: { key: string; rows: ParsedRow[] }[] = [];
+  for (const [key, rows] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
+    splitIdenticalPurchases(rows).forEach((subRows, i, split) => {
+      const same = parts.find(part => isSamePurchase(part.rows, subRows));
+      if (same) same.rows.push(...subRows);
+      else parts.push({ key: split.length > 1 ? `${key}#${i}` : key, rows: [...subRows] });
+    });
   }
+  const purchases = parts.map(({ key, rows }) => buildPurchase(key, rows, today));
 
   return purchases.sort((a, b) => {
     if (a.nextDate && b.nextDate) return a.nextDate.localeCompare(b.nextDate) || a.name.localeCompare(b.name);
@@ -238,30 +283,39 @@ export interface DueItem {
   name: string;
   number: number;
   totalInstallments: number;
+  /** Vencimento: na parcela de cartão, o da fatura dela (ver `DueDateOf`). */
   date: string;
+  /** Data em que a parcela é lançada no cartão; na dívida, o próprio vencimento. */
+  chargedOn: string;
   amount: number;
   /** Só parcelas de cartão podem ser estimadas (ver `CardInstallment.estimated`). */
   estimated: boolean;
 }
 
+/** Vencimento (YYYY-MM-DD) da fatura de uma parcela de cartão (ver `billDateOf`). Sem esta função, vale a data da parcela. */
+type DueDateOf = (purchase: InstallmentPurchase, installment: CardInstallment) => string;
+const chargeDate: DueDateOf = (_, installment) => installment.date;
+
 /**
- * Parcelas que caem no mês de referência (YYYY-MM): as das compras parceladas no cartão e as
+ * Parcelas que vencem no mês de referência (YYYY-MM): as das compras parceladas no cartão e as
  * das dívidas cadastradas. Das dívidas entram só as parcelas ainda não pagas — o cadastro
  * guarda o total pago, não o histórico de cada pagamento, então as parcelas já quitadas não
  * têm data para aparecer num mês passado.
  */
-export function dueItemsInMonth(purchases: InstallmentPurchase[], debts: Debt[], month: string): DueItem[] {
+export function dueItemsInMonth(purchases: InstallmentPurchase[], debts: Debt[], month: string, dueDateOf = chargeDate): DueItem[] {
   const items: DueItem[] = [];
   for (const purchase of purchases) {
     for (const installment of purchase.installments) {
-      if (installment.date.slice(0, 7) !== month) continue;
+      const date = dueDateOf(purchase, installment);
+      if (date.slice(0, 7) !== month) continue;
       items.push({
         key: `card:${purchase.key}:${installment.number}`,
         source: 'card',
         name: purchase.name,
         number: installment.number,
         totalInstallments: purchase.totalInstallments,
-        date: installment.date,
+        date,
+        chargedOn: installment.date,
         amount: installment.amount,
         estimated: installment.estimated,
       });
@@ -277,6 +331,7 @@ export function dueItemsInMonth(purchases: InstallmentPurchase[], debts: Debt[],
         number: installment.number,
         totalInstallments: debt.totalInstallments,
         date: installment.dueDate,
+        chargedOn: installment.dueDate,
         amount: installment.amount,
         estimated: false,
       });
@@ -310,9 +365,9 @@ export function summarizeDueItems(items: DueItem[]): DueTotals {
  * Meses com alguma parcela (de cartão ou de dívida), do mais recente para o mais antigo,
  * sempre incluindo `alwaysInclude` (o mês corrente).
  */
-export function dueMonths(purchases: InstallmentPurchase[], debts: Debt[], alwaysInclude?: string): string[] {
+export function dueMonths(purchases: InstallmentPurchase[], debts: Debt[], alwaysInclude?: string, dueDateOf = chargeDate): string[] {
   const dates = [
-    ...purchases.flatMap(p => p.installments.map(i => i.date)),
+    ...purchases.flatMap(p => p.installments.map(i => dueDateOf(p, i))),
     ...debts.flatMap(d => remainingDebtSchedule(d).map(i => i.dueDate)),
   ];
   return monthsDescending(dates, alwaysInclude);

@@ -220,17 +220,22 @@ export function billPeriod(month: string, closingDay: number, dueDay?: number): 
   };
 }
 
-// Sem o dia de fechamento cadastrado (a sincronização do banco não traz), a fatura fecha 7 dias antes
+// Sem o dia de fechamento cadastrado (a sincronização do banco nem sempre traz), a fatura fecha 7 dias antes
 // do vencimento — o prazo mais comum nos cartões.
-const DAYS_FROM_CLOSING_TO_DUE = 7;
+export const DAYS_FROM_CLOSING_TO_DUE = 7;
+
+/** Dia de fechamento do cartão: o do cadastro ou, sem ele, `DAYS_FROM_CLOSING_TO_DUE` dias antes do vencimento. */
+export function closingDayFor(dueDay: number, closingDay?: number | null): number {
+  return closingDay
+    ?? (dueDay > DAYS_FROM_CLOSING_TO_DUE ? dueDay - DAYS_FROM_CLOSING_TO_DUE : dueDay + 31 - DAYS_FROM_CLOSING_TO_DUE);
+}
 
 /**
  * Vencimento da fatura em que cai uma compra feita em `date`: a fatura cujo período (`billPeriod`) a
- * contém. Sem dia de fechamento, ele é estimado em `DAYS_FROM_CLOSING_TO_DUE` dias antes do vencimento.
+ * contém. Sem dia de fechamento, ele é estimado (`closingDayFor`).
  */
 export function billDueDate(date: string, dueDay: number, closingDay?: number): string {
-  const closing = closingDay
-    ?? (dueDay > DAYS_FROM_CLOSING_TO_DUE ? dueDay - DAYS_FROM_CLOSING_TO_DUE : dueDay + 31 - DAYS_FROM_CLOSING_TO_DUE);
+  const closing = closingDayFor(dueDay, closingDay);
   const month = date.slice(0, 7);
   for (let i = 0; i <= 2; i++) {
     const due = shiftMonth(month, i);

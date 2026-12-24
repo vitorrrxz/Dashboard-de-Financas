@@ -8,6 +8,7 @@ import { HIDDEN_VALUE, valuesHidden } from '../utils/privacy';
 import { niceTicks } from '../utils/chart';
 import { useChartAnimation } from '../hooks/useMediaQuery';
 import type { Account, Debt, Investment, NetWorthSnapshot, Transaction } from '../types';
+import { cardPredicate } from '../utils/cardBills';
 import { computeMonthlyComparison, computeYearlyComparison, computeNetWorth, monthLabel, type NetWorth } from '../utils/reports';
 import type { ProjectionPoint } from '../utils/projection';
 
@@ -71,8 +72,9 @@ export function ReportsView({ transactions, accounts, debts, investments, netWor
   const [granularity, setGranularity] = useState<'monthly' | 'yearly'>('monthly');
 
   const netWorth = useMemo(() => computeNetWorth(accounts, debts, investments, transactions), [accounts, debts, investments, transactions]);
-  const monthly = useMemo(() => computeMonthlyComparison(transactions, 12), [transactions]);
-  const yearly = useMemo(() => computeYearlyComparison(transactions), [transactions]);
+  const isCard = useMemo(() => cardPredicate(accounts), [accounts]);
+  const monthly = useMemo(() => computeMonthlyComparison(transactions, 12, undefined, isCard), [transactions, isCard]);
+  const yearly = useMemo(() => computeYearlyComparison(transactions, undefined, isCard), [transactions, isCard]);
   // FIN-112 — só o rótulo do mês para o eixo do gráfico; os valores já vêm em reais (App.tsx converte).
   const netWorthChart = useMemo(
     () => netWorthHistory.map(h => ({ ...h, label: monthLabel(h.month) })),
@@ -101,7 +103,7 @@ export function ReportsView({ transactions, accounts, debts, investments, netWor
             <CompositionCell title="Saldo em contas" amount={netWorth.liquid} balance />
             <CompositionCell title="Investimentos" amount={netWorth.investments} detail={investmentsDetail(netWorth)} />
             <CompositionCell title="Faturas em aberto" amount={netWorth.pendingBills} negative />
-            <CompositionCell title="Parcelas futuras do cartão" amount={netWorth.cardInstallments} negative />
+            <CompositionCell title="Faturas seguintes do cartão" amount={netWorth.cardInstallments} negative />
             <CompositionCell title="Dívidas em aberto" amount={netWorth.debts} negative />
           </div>
         </div>
@@ -188,7 +190,7 @@ export function ReportsView({ transactions, accounts, debts, investments, netWor
           <>
             <div className="h-72">
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={comparison} margin={{ top: 4, left: 0, right: 16, bottom: 0 }} barGap={2}>
+                <BarChart data={comparison} margin={{ top: 10, left: 0, right: 16, bottom: 0 }} barGap={2}>
                   <CartesianGrid vertical={false} />
                   <XAxis dataKey="label" axisLine={false} tickLine={false} tickMargin={6} />
                   <YAxis axisLine={false} tickLine={false} width={60} tickFormatter={axisMoney}
@@ -235,6 +237,7 @@ export function ReportsView({ transactions, accounts, debts, investments, netWor
         <h3 className="text-base font-medium text-white mb-1">Próximos meses</h3>
         <p className="text-xs text-textMuted mb-4">
           Entradas: salário, receitas extras (PLR, 13º...) e devedores. Saídas: fatura, parcelas do cartão, dívidas e despesas recorrentes.
+          No mês corrente, só o que ainda falta entrar e sair.
         </p>
         {projection.every(p => p.salaryDelta === 0 && p.debtDelta === 0) ? (
           <p className="text-sm text-textMuted py-3 px-3 rounded-md border border-dashed border-[var(--control)]">

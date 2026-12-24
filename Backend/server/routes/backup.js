@@ -389,6 +389,9 @@ router.post('/import', authLimiter, requireAuth, backupImportJsonBody, async (re
       prisma.goal.createMany({ data: rows.goals }),
       prisma.recurringTransaction.createMany({ data: rows.recurring }),
       prisma.categoryRule.createMany({ data: rows.categoryRules }),
+      // O backup pode ser de antes da classificação atual, e não tem o que veio depois dele: a próxima
+      // sincronização relê tudo desde a transação mais antiga (ver SYNC_VERSION em pluggyClassify.js).
+      prisma.pluggyItem.updateMany({ where: { userId }, data: { syncVersion: 0 } }),
     ]);
 
     const restored = Object.fromEntries(Object.keys(BACKUP_SECTIONS).map(section => [section, data[section].length]));

@@ -6,6 +6,7 @@ export const PAYMENT_TYPE_META: Record<string, { label: string }> = {
   credit:          { label: 'Crédito' },
   pix:             { label: 'PIX' },
   pix_installment: { label: 'PIX Parc.' },
+  pix_credit:      { label: 'PIX no crédito' },
 };
 
 /** FIN-106 — regra de categoria nascida da correção de uma transação (ver `createCategoryRule` em App.tsx). */

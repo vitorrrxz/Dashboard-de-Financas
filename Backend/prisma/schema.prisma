@@ -96,6 +96,13 @@ model Transaction {
   // /api/recurring-transactions/process. Sem chave estrangeira: no backup as transações voltam
   // antes das recorrências, e excluir o devedor só limpa o campo.
   recurringId String?
+  // Parcela de uma compra no cartão (3 de 10), informada pelo banco ou lida do "3/10" da descrição.
+  // Nulos quando não é parcelada ou não se sabe.
+  installmentNumber Int?
+  totalInstallments Int?
+  // Mês de VENCIMENTO (YYYY-MM) da fatura em que o lançamento de cartão entra, como a Pluggy informa. Nulo quando
+  // ela não diz: não é estimado pela data da compra.
+  billMonth   String?
   createdAt   DateTime @default(now())
 
   user        User     @relation(fields: [userId], references: [id])
@@ -178,6 +185,9 @@ model PluggyItem {
   providerName String
   status       String    // status do item na Pluggy (UPDATED, LOGIN_ERROR, OUTDATED...)
   lastSyncAt   DateTime?
+  // Versão da classificação com que a conexão foi sincronizada por inteiro. Abaixo de SYNC_VERSION
+  // (pluggyClassify.js), a próxima sincronização relê tudo o que já foi importado e corrige.
+  syncVersion  Int       @default(0)
   createdAt    DateTime  @default(now())
 
   user         User      @relation(fields: [userId], references: [id])

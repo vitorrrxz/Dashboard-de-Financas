@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo, useRef, lazy, Suspense } from 'react';
 import {
   LayoutDashboard, Wallet, Upload,
   Search, TrendingUp, Loader2,
-  LogOut, X, Menu, WifiOff, Sun, Moon, PiggyBank, Target, Repeat, HandCoins, BarChart3, Settings, Eye, EyeOff
+  LogOut, X, Menu, WifiOff, Sun, Moon, PiggyBank, Target, Repeat, HandCoins, BarChart3, Settings, Eye, EyeOff, MessageCircle
 } from 'lucide-react';
 import { ImportModal } from './components/ImportModal';
 import { NavItem } from './components/NavItem';
@@ -25,6 +25,7 @@ import { RecurringPage } from './pages/RecurringPage';
 const InvestmentsPage = lazy(() => import('./pages/InvestmentsPage').then(m => ({ default: m.InvestmentsPage })));
 const ReportsPage = lazy(() => import('./pages/ReportsPage').then(m => ({ default: m.ReportsPage })));
 const SettingsPage = lazy(() => import('./pages/SettingsPage').then(m => ({ default: m.SettingsPage })));
+const AssistantPage = lazy(() => import('./pages/AssistantPage').then(m => ({ default: m.AssistantPage })));
 const PluggyConnectButton = lazy(() => import('./components/PluggyConnectButton').then(m => ({ default: m.PluggyConnectButton })));
 import { formatBRL as fmt, toCents, toReais } from './utils/money';
 import { apiFetch, ApiError } from './services/api';
@@ -35,14 +36,16 @@ import { useFinancialStats } from './hooks/useFinancialStats';
 import { useMobileDrawer } from './hooks/useMobileDrawer';
 import { useTheme } from './hooks/useTheme';
 import { useHideValues } from './hooks/useHideValues';
+import { clearAssistantChat } from './hooks/useAssistantChat';
 import { computeBudgetProgress } from './utils/budget';
+import { cardPredicate } from './utils/cardBills';
 import { computeBalanceProjection } from './utils/projection';
 import { computeInvestmentHoldings } from './utils/investments';
 import { linkedGoalAmount } from './utils/goals';
 import { todayISO } from './utils/debts';
 import { formatDateBR, formatMonthLabel, monthsDescending, shiftMonth } from './utils/dates';
 import { downloadCSV, downloadPDFReport, exportDateSuffix, formatCurrencyCSV } from './utils/export';
-import { TRANSACTION_REPORT_HEADERS, transactionsPeriod, computeNetWorth, type NetWorth } from './utils/reports';
+import { TRANSACTION_REPORT_HEADERS, transactionsPeriod, computeNetWorth, netWorthSnapshotCents } from './utils/reports';
 import {
   ALL_MONTHS, availableMonths, countBy, filterByCategoryAndType, filterByKind, filterByMonthAndSearch, summarizeTransactions,
 } from './utils/transactions';
@@ -57,7 +60,7 @@ import type {
   NotificationType, RecurringTransaction, Salary, Transaction, PaymentType,
 } from './types';
 
-const TABS = ['dashboard', 'transactions', 'accounts', 'debts', 'budgets', 'goals', 'investments', 'recurring', 'debtors', 'reports', 'settings'] as const;
+const TABS = ['dashboard', 'transactions', 'accounts', 'debts', 'budgets', 'goals', 'investments', 'recurring', 'debtors', 'reports', 'assistant', 'settings'] as const;
 export type Tab = (typeof TABS)[number];
 
 /** A aba vive no endereço (#contas…): voltar, recarregar e abrir em outra aba mantêm a tela. */
@@ -221,15 +224,6 @@ function netWorthSnapshotFromApi(s: NetWorthSnapshot): NetWorthSnapshot {
     total: toReais(s.total),
   };
 }
-/** Payload em centavos de `POST /api/net-worth/snapshot`, a partir do patrimônio já calculado em reais. */
-function netWorthSnapshotToApi(nw: NetWorth) {
-  return {
-    liquid: toCents(nw.liquid),
-    investments: toCents(nw.investments),
-    liabilities: toCents(nw.pendingBills + nw.debts),
-    total: toCents(nw.total),
-  };
-}
 
 /**
  * Componente raiz do FinFlow — gerencia sessão (login), carrega contas, transações,
@@ -348,6 +342,7 @@ export default function App() {
     setRatesFailed(false);
     setSettingsNotice('');
     setLoadError('');
+    clearAssistantChat();
   };
 
   // FIN-121 — ao abrir: há sessão neste navegador? Sem conexão, a tela de "sem conexão" (FIN-082)
@@ -868,7 +863,7 @@ export default function App() {
     (async () => {
       try {
         const netWorth = computeNetWorth(accountsBase.items, debts, investmentsBase.items, transactionsBase.items);
-        await fetchAPI('/api/net-worth/snapshot', 'POST', netWorthSnapshotToApi(netWorth));
+        await fetchAPI('/api/net-worth/snapshot', 'POST', netWorthSnapshotCents(netWorth));
         const history = await fetchAPI('/api/net-worth/history');
         if (!cancelled) setNetWorthHistory((history as NetWorthSnapshot[]).map(netWorthSnapshotFromApi));
       } catch (err) {
@@ -928,15 +923,16 @@ export default function App() {
   // transações (não filtradas por `dashboardAccountId`) — orçamento é por categoria, não
   // por conta, então não faz sentido restringir a uma conta específica.
   const currentMonth = todayISO().slice(0, 7);
+  const isCard = useMemo(() => cardPredicate(accounts), [accounts]);
   const budgetProgress = useMemo(
-    () => computeBudgetProgress(transactionsBase.items, budgets, currentMonth),
-    [transactionsBase, budgets, currentMonth]
+    () => computeBudgetProgress(transactionsBase.items, budgets, currentMonth, isCard),
+    [transactionsBase, budgets, currentMonth, isCard]
   );
   const overBudget = budgetProgress.filter(b => b.isOverLimit); // FIN-047
   // O card de orçamento do Dashboard mostra o mês escolhido lá; o aviso de estouro e a aba Orçamentos, o mês corrente.
   const dashboardBudgetProgress = useMemo(
-    () => computeBudgetProgress(transactionsBase.items, budgets, dashboardMonth),
-    [transactionsBase, budgets, dashboardMonth]
+    () => computeBudgetProgress(transactionsBase.items, budgets, dashboardMonth, isCard),
+    [transactionsBase, budgets, dashboardMonth, isCard]
   );
   // Meses do seletor do Dashboard: os que têm lançamento e os próximos 6, para planejar (13º, PLR...).
   const dashboardMonths = useMemo(() => monthsDescending([
@@ -954,8 +950,9 @@ export default function App() {
     + Number(dashboardMonth.slice(5, 7)) - Number(currentMonth.slice(5, 7)));
   const fullProjection = useMemo(
     () => computeBalanceProjection(currentStats.realBalance, salary, debts, {
-      months: 6 + monthsAhead, currentBill: currentStats.monthCardExpense, cardInstallments: currentStats.cardInstallmentsAhead,
-      currentRecurring: currentStats.monthRecurring, currentRecurringIncome: currentStats.monthRecurringIncome, recurring: recurringBase.items,
+      months: 6 + monthsAhead, cardBills: currentStats.unpaidBills,
+      currentRecurring: currentStats.monthRecurringAhead, currentRecurringIncome: currentStats.monthRecurringIncomeAhead,
+      receivedSalary: currentStats.realized.salaryReceived, recurring: recurringBase.items,
     }),
     [currentStats, monthsAhead, recurringBase.items, salary, debts]
   );
@@ -1014,18 +1011,19 @@ export default function App() {
     () => filterByCategoryAndType(filterByMonthAndSearch(regularTransactionsBase, txMonth, search), txCategory, txPaymentType),
     [regularTransactionsBase, txMonth, search, txCategory, txPaymentType]
   );
-  const monthTotals = useMemo(() => summarizeTransactions(monthScopedBase), [monthScopedBase]);
-  const filtered = useMemo(() => filterByKind(monthScoped, txFilter), [monthScoped, txFilter]);
+  const monthTotals = useMemo(() => summarizeTransactions(monthScopedBase, isCard), [monthScopedBase, isCard]);
+  const filtered = useMemo(() => filterByKind(monthScoped, txFilter, isCard), [monthScoped, txFilter, isCard]);
 
-  // FIN-094: quantos parcelados o recorte de mês deixou de fora — a aba mostra um aviso com
-  // atalho para Dívidas, para as parcelas não parecerem ter simplesmente sumido.
-  const hiddenInstallments = useMemo(
-    () => transactions.filter(t =>
-      isInstallmentTransaction(t) && inListAccount(t) && (txMonth === ALL_MONTHS || t.date.startsWith(txMonth))
-    ).length,
+  // FIN-094: quantos parcelados o recorte de mês deixou de fora, e quanto somam em real — a aba mostra um
+  // aviso com atalho para Dívidas, para as parcelas não parecerem ter simplesmente sumido. Como nos totais, o
+  // parcelamento de uma fatura conta na quantidade, mas não no valor: as compras dela já foram contadas.
+  const hiddenInstallments = useMemo(() => {
+    const isHidden = (t: Transaction) =>
+      isInstallmentTransaction(t) && inListAccount(t) && (txMonth === ALL_MONTHS || t.date.startsWith(txMonth));
+    const totals = summarizeTransactions(transactionsBase.items.filter(isHidden), isCard);
+    return { count: transactions.filter(isHidden).length, amount: totals.expense - totals.income - totals.future.amount };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [transactions, txMonth, listAccount]
-  );
+  }, [transactions, transactionsBase, txMonth, listAccount, isCard]);
 
   /** Sufixo dos arquivos exportados: o mês de referência, ou a data de hoje em "Todos os meses". */
   const exportSuffix = () => (txMonth === ALL_MONTHS ? exportDateSuffix() : txMonth);
@@ -1073,16 +1071,15 @@ export default function App() {
     try {
       const periodo = transactionsPeriod(filtered);
       // FIN-076: totais do relatório em real, a partir do mesmo recorte já convertido.
-      const filteredBase = filterByKind(monthScopedBase, txFilter);
-      const receitas = filteredBase.filter(t => t.amount > 0).reduce((s, t) => s + t.amount, 0);
-      const despesas = filteredBase.filter(t => t.amount < 0).reduce((s, t) => s + Math.abs(t.amount), 0);
+      const totals = summarizeTransactions(filterByKind(monthScopedBase, txFilter, isCard), isCard);
       const foreignInReport = foreignCurrencies(filtered);
       await downloadPDFReport({
         title: 'FinFlow — Relatório de Transações',
         subtitles: [
           `Mês de referência: ${referenceLabel()}`,
           `Período: ${formatDateBR(periodo.from)} a ${formatDateBR(periodo.to)}  ·  ${filtered.length} transação(ões)`,
-          `Receitas: ${fmt(receitas)}  ·  Despesas: ${fmt(despesas)}  ·  Saldo: ${fmt(receitas - despesas)}`,
+          `Receitas: ${fmt(totals.income)}  ·  Despesas: ${fmt(totals.expense)}  ·  Saldo: ${fmt(totals.balance)}`,
+          ...(totals.future.count > 0 ? [`Fora da soma: ${totals.future.count} lançamento(s) com data futura, ${fmt(totals.future.amount)}`] : []),
           ...(foreignInReport.length > 0 ? [currencyReportNote(foreignInReport)] : []),
         ],
         headers: TRANSACTION_REPORT_HEADERS,
@@ -1221,6 +1218,7 @@ export default function App() {
           <NavItem icon={<TrendingUp size={16} strokeWidth={1.75}/>} label="Investimentos" active={activeTab==='investments'} onClick={() => go('investments')} />
           {/* FIN-062/FIN-063/FIN-064 */}
           <NavItem icon={<BarChart3 size={16} strokeWidth={1.75}/>} label="Relatórios" active={activeTab==='reports'} onClick={() => go('reports')} />
+          <NavItem icon={<MessageCircle size={16} strokeWidth={1.75}/>} label="Assistente" active={activeTab==='assistant'} onClick={() => go('assistant')} />
         </nav>
 
         <div className="mt-auto p-3 space-y-3">
@@ -1314,7 +1312,7 @@ export default function App() {
               onChangeChartPeriod={setChartPeriod}
               projection={dashboardProjection}
               onNavigate={setActiveTab}
-              onFilterTransactions={setTxFilter}
+              onFilterTransactions={filter => { setTxFilter(filter); setTxMonth(dashboardMonth); }}
               onShowImport={() => setShowImport(true)}
               salary={salary}
               onSaveSalary={saveSalary}
@@ -1445,6 +1443,18 @@ export default function App() {
                 investments={investmentsBase.items}
                 netWorthHistory={netWorthHistory}
                 projection={projection}
+              />
+            </Suspense>
+          )}
+
+          {activeTab === 'assistant' && userId && (
+            <Suspense fallback={<PageLoadingFallback />}>
+              <AssistantPage
+                userId={userId}
+                hasTransactions={transactions.length > 0}
+                budgets={budgets}
+                onAddBudget={addBudget}
+                onUpdateBudget={updateBudget}
               />
             </Suspense>
           )}

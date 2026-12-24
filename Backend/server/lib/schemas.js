@@ -29,7 +29,9 @@ export const accountIdField = z.preprocess(
   z.string().trim().min(1).nullable().optional()
 );
 
-export const PAYMENT_TYPES = ['debit', 'credit', 'pix', 'pix_installment'];
+// 'pix_credit' = PIX no crédito, lançado na conta do cartão, à vista ou parcelado.
+export const PAYMENT_TYPES = ['debit', 'credit', 'pix', 'pix_installment', 'pix_credit'];
+const installmentField = z.number().int().min(1).max(999).nullable().optional();
 export const transactionSchema = z.object({
   name: z.string({ error: 'Nome da transação é obrigatório.' }).trim().min(1, 'Nome da transação é obrigatório.'),
   category: z.string({ error: 'Categoria é obrigatória.' }).trim().min(1, 'Categoria é obrigatória.'),
@@ -37,6 +39,9 @@ export const transactionSchema = z.object({
   amount: z.coerce.number().int('Valor deve ser um inteiro em centavos.'),
   accountId: accountIdField,
   paymentType: z.enum(PAYMENT_TYPES).optional(),
+  installmentNumber: installmentField,
+  totalInstallments: installmentField,
+  billMonth: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Mês da fatura deve ser AAAA-MM.').nullable().optional(),
   externalId: z.string().trim().min(1).optional(), // FITID do OFX — ver computeImportHash
   // Sem `currency`: a moeda de uma transação é sempre a da conta, derivada pelo servidor
   // (FIN-074). Um `currency` enviado pelo cliente é descartado pelo Zod, como todo campo extra.

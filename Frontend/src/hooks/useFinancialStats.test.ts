@@ -51,7 +51,7 @@ describe('computeFinancialStats', () => {
 
   it('cartão sem fatura pendente (pendingBill undefined) não gera NaN', () => {
     const s = computeFinancialStats([], [acc({ type: 'credit', balance: 0, pendingBill: undefined })], [], null);
-    expect(s.pendingBills).toBe(0);
+    expect(s.totalOwed).toBe(0);
   });
 
   it('cartão com fatura pendente soma corretamente e não entra no saldo real', () => {
@@ -60,7 +60,7 @@ describe('computeFinancialStats', () => {
       acc({ type: 'checking', balance: 2000 }),
     ];
     const s = computeFinancialStats([], accounts, [], null);
-    expect(s.pendingBills).toBe(1500);
+    expect(s.totalOwed).toBe(1500);
     expect(s.realBalance).toBe(2000); // cartão não entra no saldo real
   });
 
@@ -143,26 +143,9 @@ describe('transferências entre contas e pagamento de fatura (FIN-103)', () => {
     const s = computeFinancialStats(txs, [], [], null);
     expect(s.income).toBe(1000);
     expect(s.expense).toBe(300);
-    expect(s.monthExpense).toBe(300);
-    expect(s.expenseByCategoryByMonth[today.slice(0, 7)]).toEqual([{ name: 'Alimentação', amount: 300 }]);
-    expect(s.balanceByMonth.map(m => m.balance)).toEqual([700]);
-    expect(s.dailyEvolution.map(d => d.balance)).toEqual([700]);
-  });
-});
-
-describe('computeFinancialStats — gastos por categoria, mês a mês', () => {
-  it('cada mês tem só os próprios gastos; o total soma todos', () => {
-    const txs = [
-      tx({ date: '2026-05-10', amount: -100, category: 'Lazer' }),
-      tx({ date: '2026-06-02', amount: -40, category: 'Lazer' }),
-      tx({ date: '2026-06-03', amount: -60, category: 'Saúde' }),
-      tx({ date: '2026-06-04', amount: 500, category: 'Receita' }),
-    ];
-    const s = computeFinancialStats(txs, [], [], null);
-    expect(s.expenseByCategoryByMonth).toEqual({
-      '2026-05': [{ name: 'Lazer', amount: 100 }],
-      '2026-06': [{ name: 'Saúde', amount: 60 }, { name: 'Lazer', amount: 40 }],
-    });
+    expect(s.realized).toMatchObject({ income: 1000, expense: 300, balance: 700 });
+    expect(s.realized.expenseByCategory).toEqual([{ name: 'Alimentação', amount: 300 }]);
+    expect(s.realized.flowByMonth.map(m => [m.income, m.expense])).toEqual([[1000, 300]]);
   });
 });
 
@@ -188,10 +171,8 @@ describe('computeFinancialStats — tudo o que se deve é dívida', () => {
     const debts = [debt({ totalAmount: 1000, paidAmount: 200, monthlyPayment: 100, totalInstallments: 10 })];
     const s = computeFinancialStats(txs, [card, acc({ id: 'chk' })], debts, null);
     expect(s.monthCardExpense).toBe(150);
-    expect(s.monthExpense).toBe(180); // total gasto no mês: cartão + PIX
-    expect(s.monthExpenseByType).toEqual({ debitPix: 30, credit: 50, installment: 100 });
-    // Cartão (50 à vista + 100 parcelado) + dívida cadastrada em 10x (100).
-    expect(s.monthDebtsByType).toEqual({ debitPix: 0, credit: 50, installment: 200 });
+    expect(s.realized.expense).toBe(180); // total gasto no mês: cartão + PIX
+    expect(s.realized.expenseByKind).toEqual({ pix: 30, debit: 0, pixCredit: 0, credit: 50, installment: 100 });
     // 800 cadastradas + 500 de fatura + 2 parcelas futuras de 100.
     expect(s.totalOwed).toBe(1500);
   });
@@ -218,16 +199,36 @@ describe('billPeriod — ciclo da fatura que vence no mês', () => {
   });
 });
 
+describe('computeFinancialStats — período da fatura do mês', () => {
+  // Uma compra em cada dia de 20/10 a 20/12, em cada cartão: sempre há fatura em dezembro.
+  const days = Array.from({ length: 62 }, (_, i) => advanceDays('2026-10-20', i));
+  const period = (accounts: Account[], over: Partial<Transaction> & { billMonth?: string } = {}) => computeFinancialStats(
+    accounts.flatMap(a => days.map(date => tx({ accountId: a.id, paymentType: 'credit', date, amount: -10, ...over }))),
+    accounts, [], null, [], [], '2026-12', '2026-12-24').cardPeriod;
+  it('diz de onde sai a fatura: do banco, do ciclo cadastrado, do estimado ou do mês civil', () => {
+    const full = acc({ type: 'credit', closingDay: 28, dueDay: 5 });
+    expect(period([full])).toEqual({ basis: 'closing', start: '2026-10-29', end: '2026-11-28' });
+    expect(period([full], { billMonth: '2026-12' })).toEqual({ basis: 'bank' });
+    expect(period([acc({ type: 'credit', dueDay: 19 })])).toEqual({ basis: 'estimated', start: '2026-11-13', end: '2026-12-12' });
+    expect(period([acc({ type: 'credit' })])).toEqual({ basis: 'calendar', start: '2026-12-01', end: '2026-12-31' });
+  });
+  it('cartões com ciclos diferentes, ou nenhum cartão: nenhum período', () => {
+    expect(period([acc({ type: 'credit', closingDay: 28, dueDay: 5 }), acc({ type: 'credit' })])).toBeNull();
+    expect(period([])).toBeNull();
+  });
+});
+
 describe('computeFinancialStats — saídas por dia (sobra quinzenal)', () => {
   it('somam o mesmo que as dívidas do mês (cartão + parcelas), sem as despesas; cartão cai no vencimento', () => {
-    const today = todayISO();
     const card = acc({ id: 'card', type: 'credit', dueDay: 10 });
     const txs = [
-      tx({ accountId: 'card', paymentType: 'credit', amount: -100, date: today }),
-      tx({ accountId: 'chk', paymentType: 'pix', amount: -30, date: today }),
+      tx({ accountId: 'card', paymentType: 'credit', amount: -100, date: '2026-12-01' }),
+      // Depois do fechamento: é da fatura de janeiro.
+      tx({ accountId: 'card', paymentType: 'credit', amount: -70, date: '2026-12-20' }),
+      tx({ accountId: 'chk', paymentType: 'pix', amount: -30, date: '2026-12-20' }),
     ];
-    const debts = [debt({ monthlyPayment: 50, totalInstallments: 2, nextDueDate: `${today.slice(0, 7)}-25` })];
-    const s = computeFinancialStats(txs, [card, acc({ id: 'chk' })], debts, null);
+    const debts = [debt({ monthlyPayment: 50, totalAmount: 100, totalInstallments: 2, nextDueDate: '2026-12-25' })];
+    const s = computeFinancialStats(txs, [card, acc({ id: 'chk' })], debts, null, [], [], '2026-12', '2026-12-24');
     const total = s.monthOutflows.reduce((sum, o) => sum + o.amount, 0);
     expect(total).toBe(s.monthCardExpense + s.monthDebtPayments);
     expect(s.monthOutflows).toContainEqual({ day: 10, amount: 100 });
@@ -244,7 +245,6 @@ describe('computeFinancialStats — recorrências nas dívidas do mês', () => {
       [rec({ accountId: 'chk', amount: -1500, nextOccurrence: dateInMonth(month, 28) })]);
     expect(s.monthRecurring).toBe(1500);
     expect(s.monthOutflows).toContainEqual({ day: 28, amount: 1500 });
-    expect(s.monthDebtsByType.debitPix).toBe(1500);
   });
 
   it('a já lançada no mês conta uma vez, pela transação gerada; outra despesa com nome diferente não conta', () => {
@@ -275,7 +275,6 @@ describe('computeFinancialStats — recorrências nas dívidas do mês', () => {
     ]);
     expect(s.monthCardExpense).toBe(40);
     expect(s.monthRecurring).toBe(90);
-    expect(s.monthDebtsByType.credit).toBe(130);
   });
 
   it('pausada, receita, de outro mês ou de outra conta filtrada não entram', () => {
@@ -320,13 +319,16 @@ describe('computeFinancialStats — mês escolhido no Dashboard', () => {
     expect(payments).toEqual([100, 100, 100, 0]);
   });
 
-  it('gastos, categorias e fluxo diário são do mês escolhido', () => {
-    const next = shiftMonth(month, 1);
-    const txs = [tx({ date: dateInMonth(month, 5), amount: -50, category: 'Lazer' }), tx({ date: dateInMonth(next, 5), amount: -80, category: 'Saúde' })];
-    const s = computeFinancialStats(txs, [], [], null, [], [], next);
-    expect(s.monthExpense).toBe(80);
-    expect(s.expenseByCategoryByMonth[next]).toEqual([{ name: 'Saúde', amount: 80 }]);
-    expect(s.dailyEvolution).toEqual([{ name: `${next.slice(5, 7)}/05`, balance: -80 }]);
+  it('o realizado é o do mês escolhido, e o planejado não entra nele', () => {
+    const previous = shiftMonth(month, -1);
+    const txs = [tx({ date: dateInMonth(month, 1), amount: -50, category: 'Lazer' }), tx({ date: dateInMonth(previous, 5), amount: -80, category: 'Saúde' })];
+    const recurring = [rec({ amount: -1000, nextOccurrence: dateInMonth(shiftMonth(month, 1), 5) })];
+    const s = computeFinancialStats(txs, [], [], null, [], recurring, previous);
+    expect(s.realized.expense).toBe(80);
+    expect(s.realized.expenseByCategory).toEqual([{ name: 'Saúde', amount: 80 }]);
+    const next = computeFinancialStats(txs, [], [], null, [], recurring, shiftMonth(month, 1));
+    expect(next.monthRecurring).toBe(1000);
+    expect(next.realized).toMatchObject({ until: null, hasData: false, income: 0, expense: 0, previous: null });
   });
 });
 
@@ -339,6 +341,25 @@ describe('computeFinancialStats — pagamento dividido', () => {
     const s = computeFinancialStats([], [], debts, null);
     expect(s.monthOutflows).toEqual([{ day: 10, amount: 600 }, { day: 25, amount: 400 }]);
     expect(s.monthDebtPayments).toBe(1000);
+  });
+});
+
+describe('computeFinancialStats — o que ainda falta passar pela conta (projeção)', () => {
+  const run = (txs: Transaction[], recurring: RecurringTransaction[] = []) =>
+    computeFinancialStats(txs, [acc({ id: 'chk' }), acc({ id: 'card', type: 'credit' })], [], null, [], recurring, '2026-12', '2026-12-24');
+
+  it('recorrência já lançada e devedor que já pagou não entram de novo', () => {
+    const s = run([
+      tx({ accountId: 'chk', name: 'Aluguel', amount: -1000, date: '2026-12-05' }),
+      tx({ accountId: 'chk', name: 'João', amount: 200, date: '2026-12-06' }),
+    ], [
+      rec({ accountId: 'chk', name: 'Aluguel', amount: -1000, nextOccurrence: '2027-01-05' }),
+      rec({ accountId: 'chk', name: 'Internet', amount: -120, nextOccurrence: '2026-12-29' }),
+      rec({ accountId: 'chk', name: 'João', amount: 200, nextOccurrence: '2027-01-06' }),
+      rec({ accountId: 'chk', name: 'Maria', amount: 50, nextOccurrence: '2026-12-28' }),
+    ]);
+    expect([s.monthRecurring, s.monthRecurringIncome]).toEqual([1120, 250]);
+    expect([s.monthRecurringAhead, s.monthRecurringIncomeAhead]).toEqual([120, 50]);
   });
 });
 

@@ -35,6 +35,15 @@ describe('computeBudgetProgress', () => {
     expect(progress.percentage).toBe(120);
   });
 
+  it('estorno no cartão devolve o que a compra usou, sem ficar negativo; entrada na conta não', () => {
+    const card = (t: Transaction) => t.paymentType === 'credit';
+    const refund = (amount: number) => tx({ category: 'Compras', amount, paymentType: 'credit' });
+    const spent = (txs: Transaction[]) => computeBudgetProgress(txs, [budget({ category: 'Compras' })], '2026-06', card)[0].spent;
+    const purchase = tx({ category: 'Compras', amount: -200, paymentType: 'credit' });
+    expect(spent([purchase, refund(50), tx({ category: 'Compras', amount: 999, paymentType: 'pix' })])).toBe(150);
+    expect(spent([refund(50)])).toBe(0);
+  });
+
   it('categoria sem nenhuma transação no mês tem spent 0 e percentage 0', () => {
     const budgets = [budget({ category: 'Educação', monthlyLimit: 300 })];
     const [progress] = computeBudgetProgress([], budgets, '2026-06');

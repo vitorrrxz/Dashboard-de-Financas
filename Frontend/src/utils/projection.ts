@@ -19,7 +19,7 @@ export interface ProjectionPoint {
   balance: number;
   /** Entradas do mês: salário, receitas extras (PLR, 13º...) e recorrências de receita (Devedores). */
   salaryDelta: number;
-  /** Dívidas do mês: fatura do cartão, parcelas do cartão, parcelas das dívidas e recorrências de despesa (positivo, é saída). */
+  /** Dívidas do mês: faturas do cartão, parcelas das dívidas e recorrências de despesa (positivo, é saída). */
   debtDelta: number;
 }
 
@@ -28,14 +28,14 @@ export interface ProjectionOptions {
   months?: number;
   /** Data-base da projeção (ISO YYYY-MM-DD). Padrão: hoje. Existe para os testes. */
   from?: string;
-  /** Fatura do cartão do mês corrente (já lançada), que sai no primeiro mês. */
-  currentBill?: number;
-  /** Parcelas do cartão ainda não lançadas, cada uma no mês da sua data. */
-  cardInstallments?: { date: string; amount: number }[];
-  /** Recorrências do mês corrente, lançadas ou não (`monthRecurring` do Dashboard), que saem no primeiro mês. */
+  /** Faturas do cartão a pagar (`unpaidBills` do Dashboard), cada uma no mês em que vence. */
+  cardBills?: { date: string; amount: number }[];
+  /** Recorrências do mês corrente ainda não lançadas (`monthRecurringAhead` do Dashboard), que saem no primeiro mês. */
   currentRecurring?: number;
-  /** Recorrências de receita do mês corrente (`monthRecurringIncome` do Dashboard), que entram no primeiro mês. */
+  /** Recorrências de receita do mês corrente que ainda não caíram (`monthRecurringIncomeAhead` do Dashboard): entram no primeiro mês. */
   currentRecurringIncome?: number;
+  /** Salário do mês corrente que já caiu na conta: já está no saldo atual, então não entra de novo no primeiro mês. */
+  receivedSalary?: number;
   /** Recorrências: dos meses seguintes saem (despesa) ou entram (receita) as ocorrências ainda não lançadas, cada uma no mês da sua data. */
   recurring?: RecurringTransaction[];
 }
@@ -45,7 +45,7 @@ function monthKey(dateISO: string): string {
   return dateISO.slice(0, 7);
 }
 
-/** Rótulo "out/26" a partir da chave YYYY-MM — mesmo formato de `balanceByMonth` no Dashboard. */
+/** Rótulo "out/26" a partir da chave YYYY-MM — mesmo formato do gráfico por mês do Dashboard. */
 function monthLabel(month: string): string {
   // Dia 15 de propósito: `new Date('YYYY-MM-DD')` é interpretado como UTC, e o meio do mês
   // garante que nenhum fuso horário empurre o rótulo para o mês vizinho.
@@ -54,15 +54,15 @@ function monthLabel(month: string): string {
 
 /**
  * Projeta o saldo dos próximos meses: a cada mês entra o salário (e as receitas extras, no mês delas) e saem
- * as dívidas — a fatura atual do cartão no primeiro mês, as parcelas do cartão, as parcelas ainda
- * não pagas das dívidas cadastradas no mês em que vencem e as recorrências de despesa.
+ * as dívidas — as faturas do cartão e as parcelas ainda não pagas das dívidas cadastradas, no mês em que
+ * vencem, e as recorrências de despesa.
  *
  * Parcelas com data já vencida caem no primeiro mês: o dinheiro ainda não saiu da conta. A última
  * parcela de uma dívida é limitada ao saldo devedor (`remainingDebtSchedule`, em `debts.ts`).
  *
- * ponytail: o mês corrente conta o salário e as dívidas inteiros, como o card de sobra — se o
- * salário do mês já caiu na conta, ele entra duas vezes. Gastos futuros fora de parcelas, dívidas e
- * recorrências (compras novas no cartão, contas do dia a dia) não entram.
+ * O saldo inicial é o de hoje, então do mês corrente entra e sai só o que ainda falta acontecer.
+ * ponytail: gastos futuros fora de parcelas, dívidas e recorrências (compras novas no cartão, contas do
+ * dia a dia) não entram.
  */
 export function computeBalanceProjection(
   currentBalance: number,
@@ -83,14 +83,14 @@ export function computeBalanceProjection(
   const firstMonth = monthKeys[0];
   const lastMonth = monthKeys[monthKeys.length - 1];
 
-  const debtByMonth: Record<string, number> = { [firstMonth]: (options.currentBill ?? 0) + (options.currentRecurring ?? 0) };
+  const debtByMonth: Record<string, number> = { [firstMonth]: options.currentRecurring ?? 0 };
   const addDebt = (dateISO: string, amount: number) => {
     const key = monthKey(dateISO);
     if (key > lastMonth) return;
     const bucket = key < firstMonth ? firstMonth : key;
     debtByMonth[bucket] = (debtByMonth[bucket] ?? 0) + amount;
   };
-  for (const installment of options.cardInstallments ?? []) addDebt(installment.date, installment.amount);
+  for (const bill of options.cardBills ?? []) addDebt(bill.date, bill.amount);
   for (const debt of debts) {
     for (const installment of remainingDebtSchedule(debt)) addDebt(installment.dueDate, installment.amount);
   }
@@ -106,7 +106,9 @@ export function computeBalanceProjection(
 
   let running = currentBalance;
   return monthKeys.map(month => {
-    const salaryDelta = salaryPerMonth(salary) + sumExtras(extrasInMonth(salary, month)) + (incomeByMonth[month] ?? 0);
+    const planned = salaryPerMonth(salary) + sumExtras(extrasInMonth(salary, month));
+    const received = month === firstMonth ? options.receivedSalary ?? 0 : 0;
+    const salaryDelta = Math.max(0, planned - received) + (incomeByMonth[month] ?? 0);
     const debtDelta = debtByMonth[month] ?? 0;
     running = running + salaryDelta - debtDelta;
     return {

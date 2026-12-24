@@ -9,6 +9,9 @@ import { EXPENSE_CATEGORIES } from './categories';
 function tx(overrides: Partial<Transaction>): Transaction {
   return { id: Math.random().toString(), name: 'Tx', category: 'Outros', date: '2026-09-01', amount: 0, ...overrides };
 }
+const NO_FUTURE = { count: 0, amount: 0 };
+const isCard = (t: Transaction) => t.paymentType === 'credit';
+const refund = (amount: number) => tx({ amount, paymentType: 'credit' });
 
 describe('availableMonths', () => {
   it('lista os meses presentes do mais recente para o mais antigo, sem repetir', () => {
@@ -90,6 +93,11 @@ describe('filterByKind', () => {
   it('devolve tudo em "all", inclusive o valor zero', () => {
     expect(filterByKind(dados, 'all')).toHaveLength(3);
   });
+
+  it('o estorno no cartão fica junto das despesas, que ele diminui', () => {
+    expect(filterByKind([...dados, refund(80)], 'income', isCard).map(t => t.amount)).toEqual([5000]);
+    expect(filterByKind([...dados, refund(80)], 'expense', isCard).map(t => t.amount)).toEqual([-300, 80]);
+  });
 });
 
 describe('summarizeTransactions', () => {
@@ -97,7 +105,7 @@ describe('summarizeTransactions', () => {
     const r = summarizeTransactions([
       tx({ amount: 5000 }), tx({ amount: 1200 }), tx({ amount: -300 }), tx({ amount: -700 }),
     ]);
-    expect(r).toEqual({ income: 6200, expense: 1000, balance: 5200, count: 4 });
+    expect(r).toEqual({ income: 6200, expense: 1000, balance: 5200, count: 4, future: NO_FUTURE });
   });
 
   it('reporta a despesa em módulo, não negativa', () => {
@@ -109,11 +117,21 @@ describe('summarizeTransactions', () => {
   });
 
   it('conta a transação de valor zero sem somá-la a nenhum dos lados', () => {
-    expect(summarizeTransactions([tx({ amount: 0 })])).toEqual({ income: 0, expense: 0, balance: 0, count: 1 });
+    expect(summarizeTransactions([tx({ amount: 0 })])).toEqual({ income: 0, expense: 0, balance: 0, count: 1, future: NO_FUTURE });
   });
 
   it('devolve zeros para um recorte vazio', () => {
-    expect(summarizeTransactions([])).toEqual({ income: 0, expense: 0, balance: 0, count: 0 });
+    expect(summarizeTransactions([])).toEqual({ income: 0, expense: 0, balance: 0, count: 0, future: NO_FUTURE });
+  });
+
+  it('o estorno no cartão diminui a despesa, em vez de virar receita', () => {
+    expect(summarizeTransactions([tx({ amount: 5000 }), tx({ amount: -300, paymentType: 'credit' }), refund(80)], isCard))
+      .toMatchObject({ income: 5000, expense: 220, balance: 4780 });
+  });
+
+  it('o que tem data futura fica fora da soma, à parte', () => {
+    const dados = [tx({ amount: -300, date: '2026-09-10' }), tx({ amount: -60, date: '2026-09-11' }), tx({ amount: -40, date: '2026-09-28' }), tx({ amount: -9, date: '2026-09-28', category: 'Pagamento de fatura' })];
+    expect(summarizeTransactions(dados, isCard, '2026-09-10')).toEqual({ income: 0, expense: 300, balance: -300, count: 4, future: { count: 2, amount: -100 } });
   });
 });
 
@@ -124,7 +142,7 @@ describe('transferências entre contas e pagamento de fatura (FIN-103)', () => {
   ];
 
   it('ficam fora dos totais, mas contam no recorte', () => {
-    expect(summarizeTransactions(dados)).toEqual({ income: 5000, expense: 300, balance: 4700, count: 4 });
+    expect(summarizeTransactions(dados)).toEqual({ income: 5000, expense: 300, balance: 4700, count: 4, future: NO_FUTURE });
   });
 
   it('aparecem em "Todas", não em Receitas nem em Despesas', () => {

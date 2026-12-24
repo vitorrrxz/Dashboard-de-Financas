@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 // Filtro por conta da aba Dívidas (compartilhado com Transações, ver AccountFilter).
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { DebtsPage } from './DebtsPage';
-import type { Account, Debt } from '../types';
+import type { Account, Debt, Transaction } from '../types';
 
 const account = (id: string, name: string): Account =>
   ({ id, name, bank: name, type: 'credit', balance: 0, color: '#fff' });
@@ -50,5 +50,45 @@ describe('DebtsPage — filtro por conta', () => {
   it('com uma conta só, o filtro não aparece', () => {
     renderPage(null, [accounts[0]]);
     expect(screen.queryByLabelText('Conta')).not.toBeInTheDocument();
+  });
+});
+
+describe('DebtsPage — vencimentos do mês', () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-24T12:00:00') }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  // Vence dia 19 e fecha dia 12: a compra do dia 10 é da fatura de dezembro; a do dia 20, da de janeiro.
+  const cards: Account[] = [{ ...account('a', 'Nubank'), dueDay: 19, pendingBill: 90 }, { ...account('b', 'Inter'), dueDay: 19 }];
+  const charge = (date: string, amount: number, over: Partial<Transaction> = {}): Transaction =>
+    ({ id: date + amount, name: 'Loja', category: 'Compras', date, amount, accountId: 'a', paymentType: 'credit', ...over });
+  const transactions = [
+    charge('2026-12-10', -50, { installmentNumber: 1, totalInstallments: 3 }), charge('2026-12-10', -200), charge('2026-12-20', -30), charge('2026-12-10', -7, { accountId: 'b' }),
+  ];
+  const page = (accountId: string | null) => {
+    render(<DebtsPage transactionsBase={transactions} debts={[]} accounts={cards} accountId={accountId}
+      onChangeAccount={vi.fn()} onAdd={vi.fn()} onUpdate={vi.fn()} onDelete={vi.fn()} onPaySplit={vi.fn()}/>);
+    return screen.getByRole('tabpanel', { name: 'Vencimentos' });
+  };
+  const bill = (panel: HTMLElement) => within(panel).getByText('Fatura do cartão').parentElement?.textContent?.replace(/\s/g, ' ');
+
+  it('a fatura é a que vence no mês, à vista e parcelado juntos, e não a pendente do cadastro', () => {
+    const panel = page(null);
+    expect(bill(panel)).toContain('R$ 257,00');
+    expect(within(panel).getByText('19/12')).toBeInTheDocument();
+    expect(within(panel).getByText('Lançada na fatura')).toBeInTheDocument();
+    expect(within(panel).getByText(/Só as parcelas/)).toBeInTheDocument();
+  });
+
+  it('no mês seguinte, a compra feita depois do fechamento e a parcela que ainda vai cair', () => {
+    const panel = page('a');
+    fireEvent.change(within(panel).getByLabelText('Mês de referência'), { target: { value: '2027-01' } });
+    // 30 + 50 = 80, mas o banco informou 90: ele conhece compras que a sincronização pode não ter trazido.
+    expect(bill(panel)).toContain('R$ 90,00');
+    expect(within(panel).getByText('19/01')).toBeInTheDocument();
+    expect(within(panel).getByText('A lançar')).toBeInTheDocument();
+  });
+
+  it('com uma conta escolhida, só a fatura dela', () => {
+    expect(bill(page('b'))).toContain('R$ 7,00');
   });
 });

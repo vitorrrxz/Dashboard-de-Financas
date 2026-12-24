@@ -6,6 +6,7 @@
 
 import type { Transaction } from '../types';
 import { monthsDescending } from './dates';
+import { todayISO } from './debts';
 import { isOwnTransfer } from './categories';
 
 /** Filtro de tipo aplicado pelos botões "Todas / Receitas / Despesas". */
@@ -15,15 +16,21 @@ export type TransactionKind = 'all' | 'income' | 'expense';
 export const ALL_MONTHS = 'all';
 
 export interface TransactionTotals {
-  /** Soma das entradas (valores positivos). */
+  /** Soma do que entrou em conta, até hoje. */
   income: number;
-  /** Soma das saídas, em módulo (sempre >= 0). */
+  /** Soma do que saiu, até hoje, já sem os estornos do cartão. */
   expense: number;
   /** `income - expense` — o "valor total" do mês de referência. */
   balance: number;
-  /** Quantidade de transações somadas. */
+  /** Quantidade de transações do recorte. */
   count: number;
+  /** Lançamentos com data depois de hoje: aparecem na lista, mas ainda não aconteceram e ficam fora das somas. */
+  future: { count: number; amount: number };
 }
+
+/** Diz se a transação é de cartão (ver `cardPredicate`): o estorno nele diminui a despesa, em vez de ser receita. */
+type IsCard = (t: Transaction) => boolean;
+const NO_CARDS: IsCard = () => false;
 
 /**
  * Meses (`YYYY-MM`) que aparecem nas transações, do mais recente para o mais antigo.
@@ -55,29 +62,33 @@ export function filterByMonthAndSearch(
 }
 
 /** Aplica o filtro "Todas / Receitas / Despesas" a um conjunto já recortado por mês/busca. */
-export function filterByKind(transactions: Transaction[], kind: TransactionKind): Transaction[] {
+export function filterByKind(transactions: Transaction[], kind: TransactionKind, isCard = NO_CARDS): Transaction[] {
+  if (kind === 'all') return transactions;
   // FIN-103: transferência entre contas próprias aparece só em "Todas".
-  if (kind === 'income')  return transactions.filter(t => t.amount > 0 && !isOwnTransfer(t));
-  if (kind === 'expense') return transactions.filter(t => t.amount < 0 && !isOwnTransfer(t));
-  return transactions;
+  return transactions.filter(t => t.amount !== 0 && !isOwnTransfer(t) && (t.amount > 0 && !isCard(t)) === (kind === 'income'));
 }
 
 /**
- * Soma receitas, despesas e saldo de um conjunto de transações.
+ * Soma receitas, despesas e saldo de um conjunto de transações, com as regras do "entrou" e "saiu" do Dashboard
+ * (`computeRealized`): só o que já aconteceu, e o estorno no cartão diminui a despesa.
  *
  * Transações de valor zero não entram em nenhum dos dois lados (não são entrada nem
  * saída), mas continuam contadas em `count` — que descreve o recorte, não o dinheiro. O mesmo
  * vale para transferência entre contas próprias e pagamento de fatura (FIN-103).
  */
-export function summarizeTransactions(transactions: Transaction[]): TransactionTotals {
+export function summarizeTransactions(transactions: Transaction[], isCard = NO_CARDS, today = todayISO()): TransactionTotals {
   let income = 0;
   let expense = 0;
+  const future = { count: 0, amount: 0 };
   for (const t of transactions) {
     if (isOwnTransfer(t)) continue;
-    if (t.amount > 0) income += t.amount;
-    else if (t.amount < 0) expense += Math.abs(t.amount);
+    if (t.date > today) {
+      future.count += 1;
+      future.amount += t.amount;
+    } else if (t.amount > 0 && !isCard(t)) income += t.amount;
+    else expense -= t.amount;
   }
-  return { income, expense, balance: income - expense, count: transactions.length };
+  return { income, expense, balance: income - expense, count: transactions.length, future };
 }
 
 /** Filtro por categoria e por forma de pagamento (`null` = todas). Sem forma de pagamento conta como débito, como na tabela. */

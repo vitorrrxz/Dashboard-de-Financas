@@ -140,7 +140,8 @@ export function buildDueNotifications(debts, accounts, today, dueSoonDays) {
  *   passa do limiar é desvio real.
  * - Além do percentual, a diferença absoluta precisa chegar a `minCents`.
  *
- * `transactions` em centavos (negativo = despesa). A `dedupeKey` inclui o mês: no máximo um
+ * `transactions` em centavos (negativo = despesa); `card` diz se é de cartão, onde o estorno diminui o
+ * gasto da categoria, como na tela. A `dedupeKey` inclui o mês: no máximo um
  * alerta por categoria por mês, atualizado (não duplicado) conforme o gasto cresce.
  */
 export function detectUnusualSpending(transactions, today, { months, threshold, minCents, historyStart } = {}) {
@@ -156,7 +157,7 @@ export function detectUnusualSpending(transactions, today, { months, threshold, 
   // mês → (categoria → centavos gastos)
   const spendByMonth = new Map();
   for (const t of transactions) {
-    if (t.amount >= 0 || OWN_TRANSFER_CATEGORIES.includes(t.category)) continue;
+    if ((t.amount >= 0 && !t.card) || OWN_TRANSFER_CATEGORIES.includes(t.category)) continue;
     const month = t.date.slice(0, 7);
     const counts = month === currentMonth ? t.date <= today : baselineMonths.includes(month);
     if (!counts) continue;
@@ -172,7 +173,7 @@ export function detectUnusualSpending(transactions, today, { months, threshold, 
   const candidates = [];
   for (const [category, spent] of current) {
     const total = baselineMonths.reduce((sum, month) => sum + (spendByMonth.get(month)?.get(category) ?? 0), 0);
-    const average = total / baselineMonths.length;
+    const average = Math.max(0, total / baselineMonths.length);
     if (spent - average < minCents) continue;
     if (spent < average * (1 + threshold)) continue;
 

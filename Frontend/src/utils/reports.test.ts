@@ -1,6 +1,6 @@
 // FIN-062/FIN-063/FIN-064 — agregações da aba Relatórios.
 import { describe, it, expect } from 'vitest';
-import { computeMonthlyComparison, computeYearlyComparison, computeNetWorth, transactionsPeriod } from './reports';
+import { computeMonthlyComparison, computeYearlyComparison, computeNetWorth, netWorthSnapshotCents, transactionsPeriod } from './reports';
 import type { Account, Debt, Transaction } from '../types';
 
 function tx(overrides: Partial<Transaction>): Transaction {
@@ -112,13 +112,20 @@ describe('comparativo só com o que já aconteceu', () => {
 });
 
 describe('computeNetWorth', () => {
-  it('parcelas futuras do cartão entram nos passivos', () => {
+  it('a parcela da fatura do mês e as das seguintes entram nos passivos; a de mês passado, não', () => {
     const parcelas = [1, 2, 3].map(n => tx({ name: `Loja ${n}/3`, paymentType: 'credit', amount: -100, date: `2026-${String(8 + n).padStart(2, '0')}-10` }));
     const r = computeNetWorth([acc({ type: 'checking', balance: 1000 })], [], [], parcelas, '2026-10-22');
-    // 1/3 (set) e 2/3 (out) já estão em alguma fatura; falta a 3/3 (nov).
+    // 1/3 (set) já venceu; 2/3 (out) está na fatura do mês; 3/3 (nov), na seguinte.
+    expect(r.pendingBills).toBe(100);
     expect(r.cardInstallments).toBe(100);
-    expect(r.liabilities).toBe(100);
-    expect(r.total).toBe(900);
+    expect(r.liabilities).toBe(200);
+    expect(r.total).toBe(800);
+  });
+
+  it('o retrato enviado ao servidor fecha a conta que ele confere, com parcelas e centavos quebrados pelo câmbio', () => {
+    const parcelas = [1, 2, 3].map(n => tx({ name: `Loja ${n}/3`, paymentType: 'credit', amount: -100, date: `2026-${String(8 + n).padStart(2, '0')}-10` }));
+    const worth = computeNetWorth([acc({ type: 'checking', balance: 1000.004 }), acc({ type: 'investment', balance: 500.004 })], [], [], parcelas, '2026-10-22');
+    expect(netWorthSnapshotCents(worth)).toEqual({ liquid: 100000, investments: 50000, liabilities: 20000, total: 130000 });
   });
 
   it('soma ativos e subtrai passivos', () => {

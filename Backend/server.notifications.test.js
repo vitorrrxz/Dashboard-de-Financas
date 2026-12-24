@@ -258,6 +258,13 @@ describe('notificações (FIN-065 a FIN-069)', () => {
       expect(server.detectUnusualSpending([...baseline, spend('2026-09-25', 'Alimentação', 90000)], TODAY, OPTIONS)).toEqual([]);
     });
 
+    it('o estorno no cartão desfaz a compra: devolvida, ela não gera alerta', () => {
+      const purchase = { ...spend('2026-09-05', 'Alimentação', 50000), card: true };
+      const refund = { date: '2026-09-08', category: 'Alimentação', amount: 50000, card: true };
+      expect(server.detectUnusualSpending([...baseline, purchase], TODAY, OPTIONS)).toHaveLength(1);
+      expect(server.detectUnusualSpending([...baseline, purchase, refund], TODAY, OPTIONS)).toEqual([]);
+    });
+
     it('receitas e estornos não contam como gasto', () => {
       const txs = [...baseline, { date: '2026-09-05', category: 'Alimentação', amount: 90000 }];
       expect(server.detectUnusualSpending(txs, TODAY, OPTIONS)).toEqual([]);
@@ -307,6 +314,27 @@ describe('notificações (FIN-065 a FIN-069)', () => {
       const body = await list(token);
       expect(body.notifications[0].read).toBe(true);
       expect(body.unreadCount).toBe(0);
+    });
+
+    it('gasto incomum: a compra no cartão alerta, e devolvida não', async () => {
+      const monthStart = (back) => {
+        const d = new Date();
+        d.setDate(1);
+        d.setMonth(d.getMonth() - back);
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
+      };
+      const alertsWith = async (refund) => {
+        const { token, userId } = await newUser();
+        const card = await server.prisma.account.create({ data: { userId, name: 'Cartão', bank: 'Banco', type: 'credit', balance: 0, color: '#fff' } });
+        const row = (date, amount) => ({ userId, accountId: card.id, name: 'Loja', category: 'Compras', date, amount, paymentType: 'credit' });
+        await server.prisma.transaction.createMany({
+          data: [...[3, 2, 1].map(back => row(monthStart(back), -10000)), row(isoFromToday(0), -90000), ...(refund ? [row(isoFromToday(0), 90000)] : [])],
+        });
+        await generate(token);
+        return (await list(token)).notifications.map(n => n.type);
+      };
+      expect(await alertsWith(false)).toEqual(['unusual_spending']);
+      expect(await alertsWith(true)).toEqual([]);
     });
 
     it('pagar a parcela resolve o aviso: ele é marcado como lido, não apagado', async () => {
